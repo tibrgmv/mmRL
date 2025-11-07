@@ -1,0 +1,7 @@
+defaults:
+  - data: data
+  - env: sim
+  - model: attn_lob
+  - agent: ppo
+  - logging: comet
+  - train: train

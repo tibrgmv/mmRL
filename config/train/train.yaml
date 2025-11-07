@@ -1,0 +1,5 @@
+seed: 42
+device: cpu
+max_updates: 1000
+eval_every: 20
+save_dir: ./runs

@@ -1,3 +1,13 @@
 data/
 .venv/
 .DS_Store
+__pycache__/
+*/__pycache__/
+*.pyc
+*.log
+src/utils/__pycache__/dyn_features.cpython-312.pyc
+src/utils/__pycache__/dyn_features.cpython-312.pyc
+src/utils/__pycache__/logger.cpython-312.pyc
+src/utils/__pycache__/metrics.cpython-312.pyc
+src/utils/__pycache__/normalization.cpython-312.pyc
+src/utils/__pycache__/seed.cpython-312.pyc

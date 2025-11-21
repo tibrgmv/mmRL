@@ -15,20 +15,50 @@ class AttnLOB(nn.Module):
     def __init__(self, in_T, in_feat, hid, attn_heads, attn_dim, dropout, concat_dynamic=True, dyn_dim=0):
         super().__init__()
         self.concat_dynamic=concat_dynamic
+
         conv1 = nn.Conv2d(1, 32, (1,2), stride=(1,2))
         conv2 = nn.Conv2d(32, 32, (1,5), stride=(1,5))
         conv3 = nn.Conv2d(32, 32, (1,4))
-        self.conv = nn.Sequential(conv1, nn.ReLU(), conv2, nn.ReLU(), conv3, nn.ReLU())
+
+        self.conv = nn.Sequential(
+            conv1, 
+            nn.ReLU(), 
+            conv2, 
+            nn.ReLU(), 
+            conv3, 
+            nn.ReLU()
+        )
+
         c_out = ((in_feat//2)//5 - 3 + 1)
+
         ch = 32
         self.merge = nn.Conv2d(ch, 64, (1,1))
         self.flat = nn.Flatten(2,3)
         self.incept = Inception1D(64, hid)
-        attn_layer = nn.TransformerEncoderLayer(d_model=hid*4, nhead=attn_heads, dim_feedforward=attn_dim, dropout=dropout, batch_first=True)
+
+        attn_layer = nn.TransformerEncoderLayer(
+            d_model=hid*4, 
+            nhead=attn_heads, 
+            dim_feedforward=attn_dim, 
+            dropout=dropout, 
+            batch_first=True
+        )
         self.enc = nn.TransformerEncoder(attn_layer, num_layers=1)
         final_in = hid*4 + (dyn_dim if concat_dynamic else 0) + 2
-        self.head_policy = nn.Sequential(nn.Linear(final_in, hid), nn.ReLU(), nn.Linear(hid, 2), nn.Tanh())
-        self.head_value = nn.Sequential(nn.Linear(final_in, hid), nn.ReLU(), nn.Linear(hid, 1))
+
+        self.head_policy = nn.Sequential(
+            nn.Linear(final_in, hid), 
+            nn.ReLU(), 
+            nn.Linear(hid, 2), 
+            nn.Tanh()
+        )
+        
+        self.head_value = nn.Sequential(
+            nn.Linear(final_in, hid), 
+            nn.ReLU(), 
+            nn.Linear(hid, 1)
+        )
+        
     def forward(self, lob_seq, agent_state=None, dyn=None):
         b,t,f = lob_seq.shape
         x = lob_seq.unsqueeze(1).transpose(2,3)

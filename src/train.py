@@ -11,6 +11,8 @@ from env.mm_env import MMEnv
 from model.attn_lob import AttnLOB
 from agent.ppo import PPO
 
+DEBUG_SIMPLE_POLICY = False  # Установлено False для реального обучения модели 
+
 def attach_dyn(days, cfg):
     for d in days:
         d["dyn"] = stack_dynamic(d["mid"], d["trade_dir"], d["trade_size"], d["askv"], d["bidv"],
@@ -60,14 +62,6 @@ def build_lob_window(day, idx, levels, T, norm_stats, device):
 
     return lob_seq, dyn_vec
 
-
-# def build_agent_state(env, t, cfg, device):
-#     inv = float(getattr(env, "inv", 555.0))
-#     episode_len = cfg.env.episode_len_events
-#     time_left = (episode_len - t) / episode_len
-#     agent_state = torch.tensor([[inv, time_left]], dtype=torch.float32, device=device)
-#     return agent_state
-
 def build_agent_state(inv, t, cfg, device):
     episode_len = cfg.env.episode_len_events
     time_left = (episode_len - t) / episode_len
@@ -75,11 +69,10 @@ def build_agent_state(inv, t, cfg, device):
     return agent_state
 
 
-
 @hydra.main(config_path="../config", config_name="config", version_base=None)
 def main(cfg: DictConfig):
     set_seed(cfg.train.seed)
-    logger = Logger(cfg.logging)
+    logger = Logger(cfg.logging, max_updates=cfg.train.max_updates)
     train_days = parse_split(cfg.data, "train")
     val_days   = parse_split(cfg.data, "val")
     if cfg.data.features.use_dynamic:
@@ -87,6 +80,10 @@ def main(cfg: DictConfig):
         attach_dyn(val_days, cfg)
 
     print(f"Train days: {len(train_days)}, Val days: {len(val_days)} ================ ")
+    if DEBUG_SIMPLE_POLICY:
+        print("⚠️DEBUG_SIMPLE_POLICY = True - модель НЕ обучается, используется фиксированная политика!")
+    else:
+        print("✅ Режим обучения активен")
 
     # фитим нормализацию только на train
     X_samp = []
@@ -112,31 +109,9 @@ def main(cfg: DictConfig):
     agent = PPO(model, cfg.agent)
     env = MMEnv(cfg.env)
 
-    # step=0
-    # for upd in range(cfg.train.max_updates):
-    #     for lob, agent_state, dyn in train_loader:
-    #         lob, agent_state = lob.to(cfg.train.device), agent_state.to(cfg.train.device)
-    #         dyn = None if dyn.numel()==0 else dyn.to(cfg.train.device)
-    #         with torch.no_grad():
-    #             a, _, _ = agent.act(dict(lob_seq=lob, agent_state=agent_state, dyn=dyn))
-    #         acts = a.clamp(0,1).cpu().numpy()
-    #         d = np.random.choice(train_days)
-    #         n = len(d["mid"])
-    #         t0 = np.random.randint(0, n - cfg.env.episode_len_events - 2)
-    #         sl = slice(t0, t0+cfg.env.episode_len_events+1)
-    #         env.reset(d["mid"][sl], d["bidp"][sl,0], d["askp"][sl,0])
-    #         rews=[]
-    #         for t in range(cfg.env.episode_len_events):
-    #             _, r, done, _ = env.step(acts[min(t, len(acts)-1)])
-    #             rews.append(r)
-    #             if done: break
-    #         em = env.episode_metrics()
-    #         logger.log_metrics(dict(pnl=em["final_value"], nd_pnl=nd_pnl(em["final_value"], em["avg_spread"]), pnlmap=pnlmap(em["final_value"], em["mean_abs_pos"]), pr=profit_ratio(em["final_value"], em["gross_vol"])), step=step); step+=1
-    #         break
-
-
     device = cfg.train.device
     step = 0
+    cumulative_pnl = 0.0  # Накопленный PNL для графика cumulative PNL
     norm_stats = (m, s)
     levels = cfg.data.levels
     T = cfg.data.window_T
@@ -151,8 +126,14 @@ def main(cfg: DictConfig):
 
         t0 = np.random.randint(T, max_start)
         sl_env = slice(t0, t0 + cfg.env.episode_len_events + 1)
-        state = env.reset(d["mid"][sl_env], d["bidp"][sl_env, 0], d["askp"][sl_env, 0])
+        
+        # Передаем таймстампы в окружение, если они есть
+        timestamps = d.get("timestamps")
+        timestamps_slice = timestamps[sl_env] if timestamps is not None else None
+
+        state = env.reset(d["mid"][sl_env], d["bidp"][sl_env, 0], d["askp"][sl_env, 0], timestamps=timestamps_slice)
         inv_cur = float(state["inv"])
+        total_trades_ep = 0
 
         lob_buf = []
         agent_buf = []
@@ -163,21 +144,35 @@ def main(cfg: DictConfig):
         done_buf = []
         inv_buf = []
 
+        open("mm_debug.txt", "w").close()
+
+
         for t in range(cfg.env.episode_len_events):
             idx_global = t0 + t
-
             lob_seq, dyn_vec = build_lob_window(d, idx_global, levels, T, norm_stats, device)
-            agent_state = build_agent_state(env, t, cfg, device)
+            agent_state = build_agent_state(inv_cur, t, cfg, device)
 
-            with torch.no_grad():
-                a, _, v = agent.act(dict(lob_seq=lob_seq, agent_state=agent_state, dyn=dyn_vec))
+            if DEBUG_SIMPLE_POLICY: # Простейшая ручная политика:
+                a = torch.tensor([[0.2, 0.2]], dtype=torch.float32, device=device)
+                v = torch.zeros((1, 1), dtype=torch.float32, device=device)
+
+            else:
+                with torch.no_grad():
+                    a, _, v = agent.act(dict(lob_seq=lob_seq, agent_state=agent_state, dyn=dyn_vec))
 
             act_np = a.squeeze(0).cpu().numpy()
-            _, r, done, _ = env.step(act_np)
+            state, r, done, info = env.step(act_np)
+
+            n_trades_step = info.get("n_trades_step", 0)
+            n_buys_step = info.get("n_buys_step", 0)
+            n_sells_step = info.get("n_sells_step", 0)
+            total_trades_ep += n_trades_step
+
+            inv_cur = float(state["inv"])     
+            inv_buf.append(inv_cur)
 
             lob_buf.append(lob_seq.squeeze(0))          # [T, F]
             agent_buf.append(agent_state.squeeze(0))    # [2]
-            inv_buf.append(float(getattr(env, "inv", 0.0)))
 
             if dyn_vec is None:
                 if dyn_dim > 0:
@@ -235,7 +230,7 @@ def main(cfg: DictConfig):
             a1 = acts[:, 0]
             a2 = acts[:, 1]
 
-            print(acts)
+            # print(acts)
 
             logger.log_metrics(
                 {
@@ -251,30 +246,130 @@ def main(cfg: DictConfig):
                 step=step,
             )
 
+            # Добавляем дополнительную информацию об инвентаре для диагностики
+            inv_max = inv_tensor.abs().max().item()
+            inv_nonzero_steps = (inv_tensor.abs() > 0.1).sum().item()  # шаги с ненулевым инвентарем
+            
             logger.log_metrics(
                 {
                     "inv_mean": inv_mean,
                     "inv_abs_mean": inv_abs_mean,
                     "inv_std": inv_std,
                     "inv_last": inv_last,
+                    "inv_max": inv_max,  # максимальная абсолютная позиция
+                    "inv_nonzero_pct": inv_nonzero_steps / len(inv_buf) if len(inv_buf) > 0 else 0.0,  # % шагов с ненулевым инвентарем
+                    "trades": total_trades_ep,
                 },
                 step=step,
             )
 
-
-        agent.update(batch, cfg.agent.epochs, cfg.agent.minibatch_size)
+        if not DEBUG_SIMPLE_POLICY:
+            agent.update(batch, cfg.agent.epochs, cfg.agent.minibatch_size)
 
         em = env.episode_metrics()
+        n_trades = em["gross_vol"] / env.min_unit
+        n_buys = em.get("n_buys", 0)
+        n_sells = em.get("n_sells", 0)
+        trades_log = em.get("trades_log", [])
+        
+        # Сохраняем логи сделок в файл с красивым форматированием
+        if trades_log:
+            log_filename = f"trades_log_step_{step}.csv"
+            log_path = os.path.join("outputs", log_filename)
+            os.makedirs("outputs", exist_ok=True)
+            
+            with open(log_path, "w") as f:
+                # Заголовок CSV с комментариями для читаемости
+                f.write("# ==========================================\n")
+                f.write("# Trading Log - Training Step {}\n".format(step))
+                f.write("# ==========================================\n")
+                f.write("# Columns:\n")
+                f.write("#   step: Step number in episode\n")
+                f.write("#   timestamp: Real timestamp from data\n")
+                f.write("#   type: BUY or SELL\n")
+                f.write("#   price: Execution price\n")
+                f.write("#   volume: Trade volume (units)\n")
+                f.write("#   market_price: Market mid price\n")
+                f.write("#   inv_after: Inventory after trade\n")
+                f.write("#   cash: Total cash after all trades in step\n")
+                f.write("#   cash_change: Cash change from this trade\n")
+                f.write("# ==========================================\n")
+                f.write("\n")
+                f.write("step,timestamp,type,price,volume,market_price,inv_after,cash,cash_change\n")
+                
+                # Записываем все сделки с группировкой по шагам
+                prev_step = None
+                for trade in trades_log:
+                    current_step = trade['timestamp']
+                    
+                    # Добавляем пустую строку между разными шагами для читаемости
+                    if prev_step is not None and current_step != prev_step:
+                        f.write("\n")
+                    
+                    real_ts = trade.get('real_timestamp', '')
+                    # Если таймстамп есть, используем его, иначе пустая строка
+                    ts_str = f'"{real_ts}"' if real_ts else ''
+                    cash_change = trade.get('cash_change', 0.0)
+                    
+                    # Форматируем числа для лучшей читаемости
+                    f.write(f"{current_step},{ts_str},{trade['type']},{trade['price']:.4f},"
+                           f"{trade['volume']:.0f},{trade['market_price']:.4f},"
+                           f"{trade['inv_after']:.2f},{trade['cash']:.4f},{cash_change:.4f}\n")
+                    
+                    prev_step = current_step
+        
+        # Добавляем avg_spread в логи для отладки
+        avg_spread_val = em["avg_spread"]
+        nd_pnl_val = nd_pnl(em["final_value"], avg_spread_val)
+        
+        # PNL/MAP: прибыль на единицу средней абсолютной позиции (в рублях)
+        # Это метрика эффективности использования капитала
+        # Если позиция очень маленькая или 0, метрика не информативна
+        # В таком случае используем альтернативу: PNL на единицу объема торговли
+        if len(inv_buf) > 0:
+            mid_prices_ep = d["mid"][t0:t0+len(inv_buf)]
+            mean_price_ep = mid_prices_ep.mean()
+            mean_abs_pos_units = em["mean_abs_pos"]
+            mean_abs_pos_rubles = mean_abs_pos_units * mean_price_ep
+            
+            # Используем стандартную метрику только если позиция достаточно большая
+            # Минимум 10% от минимальной единицы торговли (min_unit)
+            min_pos_threshold = env.min_unit * mean_price_ep * 0.1
+            
+            if mean_abs_pos_rubles > min_pos_threshold:
+                pnlmap_val = pnlmap(em["final_value"], mean_abs_pos_rubles)
+            else:
+                # Альтернатива: PNL на единицу объема торговли
+                # Это более стабильная метрика для маркет-мейкеров с малыми позициями
+                gross_vol_rubles = em["gross_vol"] * mean_price_ep
+                if gross_vol_rubles > 0:
+                    # Это фактически profit_ratio, но оставляем для совместимости
+                    pnlmap_val = profit_ratio(em["final_value"], gross_vol_rubles)
+                else:
+                    pnlmap_val = 0.0
+        else:
+            pnlmap_val = 0.0
+
+        # Обновляем cumulative PNL (накопленный PNL от начала обучения)
+        cumulative_pnl += em["final_value"]
+        
         logger.log_metrics(
             dict(
-                pnl=em["final_value"],
-                nd_pnl=nd_pnl(em["final_value"], em["avg_spread"]),
-                pnlmap=pnlmap(em["final_value"], em["mean_abs_pos"]),
+                pnl=em["final_value"],  # PNL за текущий эпизод
+                cumulative_pnl=cumulative_pnl,  # Накопленный PNL от начала обучения
+                nd_pnl=nd_pnl_val,
+                pnlmap=pnlmap_val,
                 pr=profit_ratio(em["final_value"], em["gross_vol"]),
+                trades = n_trades,
+                n_buys = n_buys,  # количество покупок
+                n_sells = n_sells,  # количество продаж
+                avg_spread=avg_spread_val,  # Добавляем для отладки
             ),
             step=step,
         )
         step += 1
+    
+    logger.close()
 
 
 if __name__ == "__main__": 

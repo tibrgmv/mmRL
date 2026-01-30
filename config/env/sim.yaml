@@ -5,5 +5,8 @@ episode_len_events: 2000
 fees_bps: 0
 eta: 0.5
 zeta: 0.01
-max_bias: 0.05
-max_spread: 0.1
+tick_size: 0.1       # минимальный шаг цены 
+
+# max_bias и max_spread теперь в долях от цены (0.001 = 0.1% от цены)
+max_bias: 0.001      # 0.1% от цены 
+max_spread: 0.002    # 0.2% от цены 

@@ -1,5 +1,10 @@
 seed: 42
-device: cpu
+device: cuda  
 max_updates: 1000
-eval_every: 20
+eval_every: 20  
+early_stopping_patience: 10     # N of validations without improvement for early stopping 
 save_dir: ./runs
+
+# for debugging/comparison:
+debug_simple_policy: false    
+simple_policy_action: [0.2, 0.2]  # [bias_offset, spread_offset] - fixed action values

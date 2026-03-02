@@ -1,28 +1,28 @@
 """
-Утилиты для вычисления признаков коинтегрированной пары
+Utilities for computing cointegrated pair features
 """
 import numpy as np
 from scipy import stats
 
 def compute_cointegration_beta(price1, price2, method='ols'):
     """
-    Вычисляет коэффициент коинтеграции beta для пары активов
+    Computes cointegration coefficient beta for a pair of assets
     
     Args:
-        price1: цены первого актива
-        price2: цены второго актива
-        method: метод вычисления ('ols' или 'ratio')
+        price1: prices of first asset
+        price2: prices of second asset
+        method: computation method ('ols' or 'ratio')
     
     Returns:
-        beta: коэффициент коинтеграции
+        beta: cointegration coefficient
     """
     if method == 'ols':
-        # OLS регрессия: price1 = alpha + beta * price2 + epsilon
-        # Используем scipy для более стабильного вычисления
+        # OLS regression: price1 = alpha + beta * price2 + epsilon
+        # Use scipy for more stable computation
         slope, intercept, r_value, p_value, std_err = stats.linregress(price2, price1)
         return slope
     elif method == 'ratio':
-        # Простое отношение средних
+        # Simple ratio of means
         mean1 = np.mean(price1)
         mean2 = np.mean(price2)
         if mean2 > 0:
@@ -34,29 +34,29 @@ def compute_cointegration_beta(price1, price2, method='ols'):
 
 def compute_spread_features(mid1, mid2, beta=1.0, windows=[50, 200, 600]):
     """
-    Вычисляет признаки спреда для коинтегрированной пары
+    Computes spread features for cointegrated pair
     
     Args:
-        mid1: средние цены первого актива
-        mid2: средние цены второго актива
-        beta: коэффициент коинтеграции
-        windows: окна для скользящих средних
+        mid1: mid prices of first asset
+        mid2: mid prices of second asset
+        beta: cointegration coefficient
+        windows: windows for moving averages
     
     Returns:
-        features: [n_samples, n_features] массив признаков спреда
+        features: [n_samples, n_features] array of spread features
     """
     spread = mid1 - beta * mid2
     
     features = []
     
-    # 1. Текущий спред
+    # 1. Current spread
     features.append(spread)
     
-    # 2. Процентный спред
+    # 2. Percentage spread
     spread_pct = spread / (beta * mid2 + 1e-9)
     features.append(spread_pct)
     
-    # 3. Z-score спреда (стандартизированный спред)
+    # 3. Z-score of spread (standardized spread)
     spread_mean = np.mean(spread)
     spread_std = np.std(spread)
     if spread_std > 0:
@@ -65,7 +65,7 @@ def compute_spread_features(mid1, mid2, beta=1.0, windows=[50, 200, 600]):
         spread_zscore = np.zeros_like(spread)
     features.append(spread_zscore)
     
-    # 4. Скользящие средние спреда
+    # 4. Moving averages of spread
     for w in windows:
         if len(spread) > w:
             ma = np.convolve(spread, np.ones(w) / w, mode='same')
@@ -73,7 +73,7 @@ def compute_spread_features(mid1, mid2, beta=1.0, windows=[50, 200, 600]):
         else:
             features.append(np.zeros_like(spread))
     
-    # 5. Отклонение от скользящих средних
+    # 5. Deviation from moving averages
     for w in windows:
         if len(spread) > w:
             ma = np.convolve(spread, np.ones(w) / w, mode='same')
@@ -82,7 +82,7 @@ def compute_spread_features(mid1, mid2, beta=1.0, windows=[50, 200, 600]):
         else:
             features.append(np.zeros_like(spread))
     
-    # 6. Волатильность спреда
+    # 6. Spread volatility
     spread_returns = np.diff(spread, prepend=spread[0])
     for w in windows:
         if len(spread_returns) > w:
@@ -93,7 +93,7 @@ def compute_spread_features(mid1, mid2, beta=1.0, windows=[50, 200, 600]):
     
     X = np.stack(features, axis=1).astype(np.float32)
     
-    # Заполняем NaN значения
+    # Fill NaN values
     m = np.isnan(X)
     if m.any():
         for j in range(X.shape[1]):
@@ -113,16 +113,16 @@ def compute_spread_features(mid1, mid2, beta=1.0, windows=[50, 200, 600]):
 
 def attach_pair_dyn(days, cfg):
     """
-    Добавляет динамические признаки для пары активов
+    Adds dynamic features for a pair of assets
     
     Args:
-        days: список словарей с данными пары
-        cfg: конфигурация
+        days: list of dictionaries with pair data
+        cfg: configuration
     """
     from utils.dyn_features import stack_dynamic
     
     for d in days:
-        # Динамические признаки для первого актива
+        # Dynamic features for first asset
         dyn1 = stack_dynamic(
             d["mid1"], d["trade_dir1"], d["trade_size1"], 
             d["askv1"], d["bidv1"],
@@ -132,7 +132,7 @@ def attach_pair_dyn(days, cfg):
             cfg.data.features.osi_windows
         )
         
-        # Динамические признаки для второго актива
+        # Dynamic features for second asset
         dyn2 = stack_dynamic(
             d["mid2"], d["trade_dir2"], d["trade_size2"],
             d["askv2"], d["bidv2"],
@@ -142,7 +142,7 @@ def attach_pair_dyn(days, cfg):
             cfg.data.features.osi_windows
         )
         
-        # Признаки спреда
+        # Spread features
         spread_feat = compute_spread_features(
             d["mid1"], d["mid2"],
             beta=getattr(cfg.data, 'cointegration_beta', 1.0),

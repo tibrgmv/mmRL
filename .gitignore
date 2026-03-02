@@ -5,6 +5,7 @@ data/
 __pycache__/
 */__pycache__/
 outputs/
+checkpoints/
 *.pyc
 *.log
 src/utils/__pycache__/dyn_features.cpython-312.pyc

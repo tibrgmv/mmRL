@@ -4,7 +4,7 @@ latency_events: 0
 episode_len_events: 2000
 fees_bps: 0
 eta: 0.5
-zeta: 0.5            # Balanced inventory penalty 
+zeta: 0.5            # Balanced inventory penalty (legacy, kept for compatibility)
 tick_size: 0.1       # minimum price step
 
 max_bias: 0.001      # 0.1% of price
@@ -13,4 +13,22 @@ max_spread: 0.003    # 0.3% of price
 pnl_time_discount: true           # If position closed quickly -> no discount (or minimal)
 pnl_discount_type: "exponential"  # "linear" / "exponential"
 pnl_discount_rate: 0.001          # Discount rate per time step (exp: decay_rate, lin: fraction per step)
-pnl_max_hold_time: 100            # Maximum holding time for full discount (for linear discount) 
+pnl_max_hold_time: 100            # Maximum holding time for full discount (for linear discount)
+
+# Risk-adjusted PnL parameters (from gen_res_stat.txt)
+risk_time1: 60.0      # Minimum time (in time steps) before risk adjustment kicks in
+risk_time2: 900.0     # Maximum time (in time steps) for full risk adjustment
+risk_curve_prof: 2.5  # Exponential weight for profits (higher = faster decay with time)
+risk_curve_loss: 0.75 # Exponential weight for losses (higher = faster penalty with time)
+
+# Inventory and idle penalties (from gen_res_stat.txt)
+lambda_inventory: 0.1  # Inventory exposure penalty coefficient
+lambda_idle: 0.25      # Idle position penalty coefficient
+grace_per: 0.1         # Grace period for exposure (10% - no penalty below this)
+gamma_inv: 1.5         # Power for exposure penalty curve
+
+# Deep quote and no-quote options
+allow_deep_quotes: true   # Allow very deep quotes (0.3-1%)
+allow_no_quote: true      # Allow not quoting on a side
+deep_spread_min: 0.003    # 0.3% minimum for deep quotes
+deep_spread_max: 0.01     # 1% maximum for deep quotes 

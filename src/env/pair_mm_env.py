@@ -1,4 +1,4 @@
-#     НА ЭТАПЕ РАЗРАБОТКИ
+# under development
 """
 Environment for market making of cointegrated pair of assets
 Trading a pair means: long one asset, short the other (market neutral position)

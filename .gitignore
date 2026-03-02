@@ -17,3 +17,7 @@ src/utils/__pycache__/seed.cpython-312.pyc
 src/utils/__pycache__/logger.cpython-312.pyc
 src/mm_debug.txt
 src/utils/__pycache__/logger.cpython-312.pyc
+gen_res_stat.txt
+baseline_results/
+КРАТКИЙ_ПЛАН.md
+report.tex

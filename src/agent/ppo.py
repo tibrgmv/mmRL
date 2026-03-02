@@ -33,7 +33,7 @@ class PPO:
         mu = torch.clamp(mu, 0.01, 0.99)  
 
         # increase std for better exploration, especially at start of training
-        std_base = 0.25  # увеличено для большего exploration
+        std_base = 0.25  # increased for more exploration
         std = torch.ones_like(mu) * std_base
         
         # increase std for action 2 (spread) by 2x
@@ -91,7 +91,7 @@ class PPO:
         # dyn   - dynamic features (market sentiment, order book depth, etc.)
         obs = dict(lob_seq=batch["lob"], agent_state=batch["agent"], dyn=batch.get("dyn"))
 
-        # сheck for NaN 
+        # check for NaN 
         for k, v in obs.items():
             if v is not None and torch.isnan(v).any():
                 print(f"WARNING: NaN detected in obs['{k}']")
@@ -110,7 +110,7 @@ class PPO:
             mu0 = (mu0_raw + 1) / 2         
             mu0 = torch.clamp(mu0, 0.01, 0.99)
             
-            std0_base = 0.25  # увеличено для большего exploration
+            std0_base = 0.25  # increased for more exploration
             std0 = torch.ones_like(mu0) * std0_base
             std0[:, 1] = std0[:, 1] * 2.0  
             

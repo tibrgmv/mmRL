@@ -4,6 +4,9 @@ import numpy as np
 import torch
 import hydra
 from omegaconf import DictConfig
+import matplotlib.pyplot as plt
+import seaborn as sns
+from pathlib import Path
 
 import warnings
 warnings.filterwarnings('ignore')
@@ -32,7 +35,7 @@ def get_device(device_config: str) -> str:
         if torch.cuda.is_available():
             return device_config
         else:
-            print(f"⚠️  CUDA unavailable, using CPU")
+            print(f"WARNING: CUDA unavailable, using CPU")
             return 'cpu'
     return device_config 
 
@@ -230,10 +233,12 @@ def run_validation(agent, val_days, env, logger, step, cfg, norm_stats, levels, 
                 # for visualization
                 prices_buf.append({
                     'mid_price': info.get('mid_price', 0.0),
-                    'agent_bid': info.get('agent_bid', 0.0),
-                    'agent_ask': info.get('agent_ask', 0.0),
+                    'agent_bid': info.get('agent_bid'),
+                    'agent_ask': info.get('agent_ask'),
                     'market_bid': info.get('market_bid', 0.0),
                     'market_ask': info.get('market_ask', 0.0),
+                    'quote_bid': info.get('quote_bid', True),
+                    'quote_ask': info.get('quote_ask', True),
                 })
                 
                 if done:
@@ -263,14 +268,245 @@ def run_validation(agent, val_days, env, logger, step, cfg, norm_stats, levels, 
             mean_val = np.mean(values)
             val_log_dict[key] = mean_val
     
+    val_log_dict['val_pnl_list'] = val_metrics.get('val_pnl', []) 
+    
     logger.log_metrics(val_log_dict, step=step)
     
     if len(val_prices_all) > 0:
         logger.log_prices_plot(val_prices_all, step=step, prefix="val_")
     
-    agent.model.train()  # return model to training mode
+    
+    agent.model.train()  
     
     return val_log_dict
+
+
+def run_episode(agent, day, env, cfg, t0, T, norm_stats, levels, dyn_dim, device):
+    """Runs a single episode from t0."""
+    n = len(day["mid"])
+    max_start = n - cfg.env.episode_len_events - 2
+    if max_start <= T or t0 >= max_start:
+        return None
+    
+    sl_env = slice(t0, t0 + cfg.env.episode_len_events + 1)
+    state = env.reset(day["mid"][sl_env], day["bidp"][sl_env, 0], day["askp"][sl_env, 0])
+    inv_cur = float(state["inv"])
+    
+    episode_len_actual = min(cfg.env.episode_len_events, n - t0 - 1)
+    if episode_len_actual <= 0:
+        return None
+    
+    indices = [t0 + t for t in range(episode_len_actual)]
+    lob_tensor_batch, dyn_tensor_batch = build_lob_windows_batch(
+        day, indices, levels, T, norm_stats, device
+    )
+    
+    for t in range(episode_len_actual):
+        lob_seq = lob_tensor_batch[t:t+1]
+        time_left = (episode_len_actual - t) / episode_len_actual
+        agent_state = torch.tensor([[inv_cur, time_left]], dtype=torch.float32, device=device)
+        
+        dyn_vec = None
+        if dyn_tensor_batch is not None:
+            dyn_vec = dyn_tensor_batch[t:t+1]
+        
+        a, _, _ = agent.act(dict(lob_seq=lob_seq, agent_state=agent_state, dyn=dyn_vec))
+        act_np = np.array(a.squeeze(0).cpu().detach().tolist(), dtype=np.float32)
+        state, r, done, info = env.step(act_np)
+        
+        inv_cur = float(state["inv"])
+        
+        if done:
+            break
+    
+    em = env.episode_metrics()
+    pnl = em.get("pnl", em["final_value"])
+    return pnl
+
+
+def run_model_distribution(agent, test_days, env, cfg, norm_stats, levels, T, dyn_dim, device, checkpoint_path=None):
+    """
+    Runs trained model on test data with random episodes to collect PNL distribution.
+    Uses maximum number of episodes with different seeds.
+    
+    Args:
+        agent:           Trained agent
+        test_days:       List of test days
+        env:             Environment
+        cfg:             Configuration
+        norm_stats:      Normalization statistics
+        levels:          Number of LOB levels
+        T:               Window size
+        dyn_dim:         dynamic features dimension
+        device:          Device (CPU/GPU)
+        checkpoint_path: Path to checkpoint (optional, if model is already loaded)
+    """
+    if checkpoint_path and os.path.exists(checkpoint_path):
+        print(f"Loading model from checkpoint: {checkpoint_path}")
+        checkpoint = torch.load(checkpoint_path, map_location=device)
+        if 'model_state_dict' in checkpoint:
+            agent.model.load_state_dict(checkpoint['model_state_dict'])
+        elif 'agent_state_dict' in checkpoint:
+            agent.model.load_state_dict(checkpoint['agent_state_dict'])
+        elif 'state_dict' in checkpoint:
+            agent.model.load_state_dict(checkpoint['state_dict'])
+        else:
+            agent.model.load_state_dict(checkpoint)
+        print("Model loaded from checkpoint")
+    
+    agent.model.eval()
+    
+    # determine which days to use
+    num_test_days = getattr(cfg.train, 'num_test_days', None)
+    if num_test_days is not None and num_test_days > 0:
+        test_days_to_use = test_days[:num_test_days]
+    else:
+        test_days_to_use = test_days
+    
+    # calculate maximum number of episodes
+    num_runs = getattr(cfg.train, 'num_test_runs', 200)
+    
+    # calculate total possible episodes across all days
+    total_possible_episodes = 0
+    for day in test_days_to_use:
+        n = len(day["mid"])
+        max_start = n - cfg.env.episode_len_events - 2
+        if max_start > T:
+            total_possible_episodes += (max_start - T)
+    
+    # use maximum available or requested
+    num_runs = min(num_runs, total_possible_episodes)
+    
+    print(f"\nRunning {num_runs} random episodes on {len(test_days_to_use)} test day(s)...")
+    print(f"   Total possible episodes: {total_possible_episodes}")
+    print(f"   Progress: ", end="", flush=True)
+    
+    pnl_list = []
+    
+    # use different seeds for each run
+    base_seed = cfg.train.seed if hasattr(cfg.train, 'seed') else 42
+    seeds = [base_seed + i for i in range(num_runs)]
+    
+    with torch.no_grad():
+        for run_idx, seed in enumerate(seeds):
+            set_seed(seed)
+            
+            day = np.random.choice(test_days_to_use)
+            n = len(day["mid"])
+            max_start = n - cfg.env.episode_len_events - 2
+            
+            if max_start <= T:
+                continue
+            
+            t0 = np.random.randint(T, max_start)
+            
+            pnl = run_episode(agent, day, env, cfg, t0, T, norm_stats, levels, dyn_dim, device)
+            
+            if pnl is not None:
+                pnl_list.append(pnl)
+            
+            if (run_idx + 1) % 10 == 0:
+                print(f"{run_idx + 1}/{num_runs} ", end="", flush=True)
+    
+    print(f"\nCollected {len(pnl_list)} PNL values from {num_runs} episodes")
+    
+    if len(pnl_list) == 0:
+        print("ERROR: No valid episodes collected!")
+        return
+    
+    mean_pnl = np.mean(pnl_list)
+    median_pnl = np.median(pnl_list)
+    std_pnl = np.std(pnl_list)
+    min_pnl = np.min(pnl_list)
+    max_pnl = np.max(pnl_list)
+    
+    print(f"\nPNL Statistics:")
+    print(f"   Mean:   {mean_pnl:.6f}")
+    print(f"   Median: {median_pnl:.6f}")
+    print(f"   Std:    {std_pnl:.6f}")
+    print(f"   Min:    {min_pnl:.6f}")
+    print(f"   Max:    {max_pnl:.6f}")
+    
+    output_dir = os.path.join(os.getcwd(), "test_results")
+    os.makedirs(output_dir, exist_ok=True)
+    
+    sns.set_style("whitegrid")
+    plt.rcParams['figure.figsize'] = (10, 6)
+    
+    fig, ax = plt.subplots(figsize=(10, 6))
+    n, bins, patches = ax.hist(pnl_list, bins=50, alpha=0.7, color='steelblue', edgecolor='black', linewidth=0.5)
+    
+    ax.axvline(mean_pnl, color='red', linestyle='--', linewidth=2, label=f'Mean: {mean_pnl:.4f}')
+    ax.axvline(median_pnl, color='green', linestyle='--', linewidth=2, label=f'Median: {median_pnl:.4f}')
+    
+    stats_text = f'N = {len(pnl_list)}\nMean = {mean_pnl:.4f}\nMedian = {median_pnl:.4f}\nStd = {std_pnl:.4f}\nMin = {min_pnl:.4f}\nMax = {max_pnl:.4f}'
+    ax.text(0.02, 0.98, stats_text, transform=ax.transAxes, 
+           fontsize=10, verticalalignment='top',
+           bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
+    
+    ax.set_xlabel('PNL', fontsize=12)
+    ax.set_ylabel('Frequency', fontsize=12)
+    ax.set_title(f'Distribution of Returns: Trained RL Model\n({len(pnl_list)} runs)', fontsize=14, fontweight='bold')
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+    
+    plt.tight_layout()
+    histogram_path = os.path.join(output_dir, 'pnl_distribution_trained_model.png')
+    plt.savefig(histogram_path, dpi=300, bbox_inches='tight')
+    plt.close()
+    
+    print(f"\nHistogram saved: {histogram_path}")
+    
+    stats_path = os.path.join(output_dir, 'pnl_statistics_trained_model.txt')
+    with open(stats_path, 'w') as f:
+        f.write("PNL Distribution Statistics - Trained RL Model\n")
+        f.write("=" * 60 + "\n\n")
+        f.write(f"Number of runs: {len(pnl_list)}\n")
+        f.write(f"Mean:   {mean_pnl:.6f}\n")
+        f.write(f"Median: {median_pnl:.6f}\n")
+        f.write(f"Std:    {std_pnl:.6f}\n")
+        f.write(f"Min:    {min_pnl:.6f}\n")
+        f.write(f"Max:    {max_pnl:.6f}\n")
+    
+    print(f"Statistics saved: {stats_path}")
+    
+    if hasattr(cfg.logging, 'comet') and cfg.logging.comet.get('enabled', False):
+        try:
+            from utils.logger import Logger
+            temp_logger = Logger(cfg.logging, max_updates=1)
+            if temp_logger.exp:
+                fig_ml, ax_ml = plt.subplots(figsize=(10, 6))
+                n_ml, bins_ml, patches_ml = ax_ml.hist(pnl_list, bins=50, alpha=0.7, color='steelblue', edgecolor='black', linewidth=0.5)
+                ax_ml.axvline(mean_pnl, color='red', linestyle='--', linewidth=2, label=f'Mean: {mean_pnl:.4f}')
+                ax_ml.axvline(median_pnl, color='green', linestyle='--', linewidth=2, label=f'Median: {median_pnl:.4f}')
+                stats_text_ml = f'N = {len(pnl_list)}\nMean = {mean_pnl:.4f}\nMedian = {median_pnl:.4f}\nStd = {std_pnl:.4f}\nMin = {min_pnl:.4f}\nMax = {max_pnl:.4f}'
+                ax_ml.text(0.02, 0.98, stats_text_ml, transform=ax_ml.transAxes, 
+                           fontsize=10, verticalalignment='top',
+                           bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
+                ax_ml.set_xlabel('PNL', fontsize=12)
+                ax_ml.set_ylabel('Frequency', fontsize=12)
+                ax_ml.set_title(f'Distribution of Returns: Trained RL Model\n({len(pnl_list)} runs)', fontsize=14, fontweight='bold')
+                ax_ml.legend()
+                ax_ml.grid(True, alpha=0.3)
+                plt.tight_layout()
+                
+                temp_logger.exp.log_figure(
+                    figure_name='test_pnl_distribution',
+                    figure=fig_ml,
+                    step=0
+                )
+                temp_logger.exp.log_metrics({
+                    'test_pnl_mean': mean_pnl,
+                    'test_pnl_median': median_pnl,
+                    'test_pnl_std': std_pnl,
+                    'test_pnl_min': min_pnl,
+                    'test_pnl_max': max_pnl,
+                }, step=0)
+                plt.close(fig_ml)
+                temp_logger.close()
+                print("Results logged to Comet ML")
+        except Exception as e:
+            print(f"WARNING: Failed to log to Comet ML: {e}")
 
 
 @hydra.main(config_path="../config", config_name="config", version_base=None)
@@ -279,7 +515,7 @@ def main(cfg: DictConfig):
     logger = Logger(cfg.logging, max_updates=cfg.train.max_updates)
     
     print("\n" + "="*60)
-    print("📊 LOADING DATA")
+    print("LOADING DATA")
     train_days = parse_split(cfg.data, "train")
     val_days   = parse_split(cfg.data, "val")
     test_days  = parse_split(cfg.data, "test")  
@@ -289,10 +525,10 @@ def main(cfg: DictConfig):
         attach_dyn(val_days, cfg)
         attach_dyn(test_days, cfg)
     
-    print(f"\n✅ Data loaded:")
-    print(f"   🟢 TRAIN: {len(train_days)} days")
-    print(f"   🟡 VAL:   {len(val_days)} days")
-    print(f"   🔴 TEST:  {len(test_days)} days")
+    print(f"\nData loaded:")
+    print(f"   TRAIN: {len(train_days)} days")
+    print(f"   VAL:   {len(val_days)} days")
+    print(f"   TEST:  {len(test_days)} days")
     print("="*60 + "\n")
     
     # check if simple policy mode is enabled 
@@ -300,11 +536,11 @@ def main(cfg: DictConfig):
     simple_policy_action = getattr(cfg.train, 'simple_policy_action', [0.2, 0.2])  # [bias_offset, spread_offset]
     
     if use_simple_policy:
-        print("⚠️  SIMPLE POLICY MODE: model is NOT training, using fixed actions!")
+        print("WARNING: SIMPLE POLICY MODE: model is NOT training, using fixed actions!")
         print(f"   Fixed action: bias={simple_policy_action[0]}, spread={simple_policy_action[1]}")
-        print("   ⚡ All expensive data processing is SKIPPED for speed")
+        print("   All expensive data processing is SKIPPED for speed")
     else:
-        print("✅ Training mode active")
+        print("Training mode active")
 
     # fit normalization only on train
     X_samp = []
@@ -334,7 +570,7 @@ def main(cfg: DictConfig):
     
     # main -----------------------------------------------------
     device = get_device(cfg.train.device)
-    print(f"🖥️  Using device: {device}")
+    print(f"Using device: {device}")
     
     model = AttnLOB(cfg.data.window_T, 2*cfg.data.levels+2*cfg.data.levels, cfg.model.hid, cfg.model.attn_heads, cfg.model.attn_dim, cfg.model.dropout, True, dyn_dim).to(device)
     agent = PPO(model, cfg.agent)
@@ -347,10 +583,11 @@ def main(cfg: DictConfig):
     
     val_frequency = getattr(cfg.train, 'eval_every', 20)  
     train_cumulative_pnl = 0.0
-    val_cumulative_pnl_total = 0.0
+    val_cumulative_pnl_total = 0.0  
     
     # early stopping to control overfitting
     best_val_cumulative_pnl = float('-inf')
+    best_val_mean_pnl = float('-inf')  
     patience = getattr(cfg.train, 'early_stopping_patience', 5)
     patience_counter = 0
     best_checkpoint_path = None
@@ -378,6 +615,7 @@ def main(cfg: DictConfig):
         done_buf = []
         inv_buf = []
         prices_buf = []
+        trades_buf = []  
 
         episode_len_actual = min(cfg.env.episode_len_events, n - t0 - 1)
         if episode_len_actual <= 0:
@@ -432,9 +670,8 @@ def main(cfg: DictConfig):
                 }
                 logger.log_metrics(metrics_dict, step=step)
             
-            # Skip all training data collection and model updates
         else:
-            # NORMAL TRAINING MODE: Full data processing
+            # NORMAL TRAINING MODE
             indices = [t0 + t for t in range(episode_len_actual)]
             
             lob_tensor_batch, dyn_tensor_batch = build_lob_windows_batch(
@@ -469,11 +706,31 @@ def main(cfg: DictConfig):
                 # for visualization
                 prices_buf.append({
                     'mid_price': info.get('mid_price', 0.0),
-                    'agent_bid': info.get('agent_bid', 0.0),
-                    'agent_ask': info.get('agent_ask', 0.0),
+                    'agent_bid': info.get('agent_bid'),
+                    'agent_ask': info.get('agent_ask'),
                     'market_bid': info.get('market_bid', 0.0),
                     'market_ask': info.get('market_ask', 0.0),
+                    'quote_bid': info.get('quote_bid', True),
+                    'quote_ask': info.get('quote_ask', True),
                 })
+                
+                # for trades visualization
+                executed_trades = info.get('executed_trades', [])
+                if executed_trades:
+                    trades_buf.append({
+                        'mid_price': info.get('mid_price', 0.0),
+                        'market_bid': info.get('market_bid', 0.0),
+                        'market_ask': info.get('market_ask', 0.0),
+                        'trades': [{'side': side, 'price': price, 'volume': vol} 
+                                  for side, price, vol in executed_trades]
+                    })
+                else:
+                    trades_buf.append({
+                        'mid_price': info.get('mid_price', 0.0),
+                        'market_bid': info.get('market_bid', 0.0),
+                        'market_ask': info.get('market_ask', 0.0),
+                        'trades': []
+                    })
 
                 lob_buf.append(lob_seq.squeeze(0))  # [T, F]
                 agent_buf.append(agent_state.squeeze(0))  # [2]
@@ -571,22 +828,42 @@ def main(cfg: DictConfig):
         if len(prices_buf) > 0:
             logger.log_prices_plot(prices_buf, step=step, prefix="train_")
         
+        if len(trades_buf) > 0:
+            logger.log_trades_plot(trades_buf, step=step, prefix="train_")
+        
         # run validation periodically ------------------------------------
         if step % val_frequency == 0 and step > 0:
             val_metrics = run_validation(agent, val_days, env, logger, step, cfg, norm_stats, levels, T, dyn_dim, device)
             
             if val_metrics is not None:
                 mean_val_pnl = val_metrics.get('val_pnl', 0.0)
-                val_cumulative_pnl_total += mean_val_pnl
-                val_metrics['val_cumulative_pnl'] = val_cumulative_pnl_total
                 
-                logger.log_metrics({'val_cumulative_pnl': val_cumulative_pnl_total}, step=step)
+                val_pnl_list = val_metrics.get('val_pnl_list', [])
+                
+                if val_pnl_list:
+                    
+                    sum_val_pnl = sum(val_pnl_list)
+                    val_cumulative_pnl_total += sum_val_pnl
+                else:
+                    num_val_episodes_actual = min(10, len(val_days))
+                    val_cumulative_pnl_total += mean_val_pnl * num_val_episodes_actual
+                
+                val_metrics['val_cumulative_pnl'] = val_cumulative_pnl_total
+                val_metrics['val_mean_pnl'] = mean_val_pnl  
+                
+                logger.log_metrics({
+                    'val_cumulative_pnl': val_cumulative_pnl_total,
+                    'val_mean_pnl': mean_val_pnl,
+                    'val_episodes_count': len(val_pnl_list) if val_pnl_list else 0,
+                }, step=step)
                 
                 current_val_pnl = val_cumulative_pnl_total
+                current_mean_pnl = mean_val_pnl
                 
                 # early stopping: check improvement
                 if current_val_pnl > best_val_cumulative_pnl:
                     best_val_cumulative_pnl = current_val_pnl
+                    best_val_mean_pnl = current_mean_pnl
                     patience_counter = 0
                     
                     # save best checkpoint
@@ -596,23 +873,26 @@ def main(cfg: DictConfig):
                     checkpoint_data = {
                         'step': step,
                         'val_cumulative_pnl': current_val_pnl,
+                        'val_mean_pnl': current_mean_pnl,
                         'model_state_dict': model.state_dict(),
                         'agent_state_dict': agent.model.state_dict(),
                     }
                     torch.save(checkpoint_data, best_checkpoint_path)
-                    print(f"✅ New best checkpoint! Val cumulative PNL: {current_val_pnl:.6f}")
+                    print(f"New best checkpoint! Val cumulative PNL: {current_val_pnl:.6f} (mean: {current_mean_pnl:.6f})")
                     print(f"   Saved to: {best_checkpoint_path}")
                     
                     if logger.exp:
                         logger.exp.log_model("best_model", best_checkpoint_path, overwrite=True)
                 else:
                     patience_counter += 1
-                    print(f"⚠️  Val PNL did not improve ({current_val_pnl:.6f} <= {best_val_cumulative_pnl:.6f})")
+                    print(f"WARNING: Val cumulative PNL did not improve ({current_val_pnl:.6f} <= {best_val_cumulative_pnl:.6f})")
+                    print(f"   Mean PNL: {current_mean_pnl:.6f} (best mean: {best_val_mean_pnl:.6f})")
                     print(f"   Patience: {patience_counter}/{patience}")
                     
                     if patience_counter >= patience:
-                        print(f"\n🛑 EARLY STOPPING: Patience exhausted ({patience_counter}/{patience})")
+                        print(f"\nEARLY STOPPING: Patience exhausted ({patience_counter}/{patience})")
                         print(f"   Best Val cumulative PNL: {best_val_cumulative_pnl:.6f}")
+                        print(f"   Best Val mean PNL: {best_val_mean_pnl:.6f}")
                         print(f"   Stopping training at step {step}")
                         break
             
@@ -639,32 +919,30 @@ def main(cfg: DictConfig):
         'agent_state_dict': agent.model.state_dict(),
     }
     torch.save(final_checkpoint_data, final_checkpoint_path)
-    print(f"\n💾 Final checkpoint saved: {final_checkpoint_path}")
+    print(f"\nFinal checkpoint saved: {final_checkpoint_path}")
     
     # use best checkpoint if available
     if best_checkpoint_path and os.path.exists(best_checkpoint_path):
-        print(f"📌 Using best checkpoint: {best_checkpoint_path}")
+        print(f"Using best checkpoint: {best_checkpoint_path}")
         final_checkpoint_path = best_checkpoint_path
     
     # upload final checkpoint to Comet ML
     if logger.exp:
         logger.exp.log_model("final_model", final_checkpoint_path, overwrite=True)
-        print(f"☁️  Checkpoint uploaded to Comet ML")
+        print(f"Checkpoint uploaded to Comet ML")
     
     logger.close()
     
-    # automatically run test after training ------------------------------------
+    # automatically run test distribution after training ------------------------
     print("\n" + "="*60)
-    print("🧪 AUTOMATIC TEST RUN")
+    print("AUTOMATIC TEST DISTRIBUTION")
     print("="*60)
     
     try:
-        from eval import run_test
-        run_test(
+        run_model_distribution(
             agent=agent,
             test_days=test_days,
             env=env,
-            logger=logger,
             cfg=cfg,
             norm_stats=norm_stats,
             levels=levels,
@@ -674,14 +952,10 @@ def main(cfg: DictConfig):
             checkpoint_path=final_checkpoint_path
         )
         print("="*60)
-        print("✅ Test completed successfully!")
+        print("Test distribution completed successfully!")
         print("="*60)
-    except ImportError:
-        print("⚠️  Failed to import run_test from eval.py")
-        print("   Run test manually:")
-        print(f"   python src/eval.py train.checkpoint_path={final_checkpoint_path}")
     except Exception as e:
-        print(f"❌ Error running test: {e}")
+        print(f"ERROR: Error running test distribution: {e}")
         import traceback
         traceback.print_exc()
         print(f"\n   Run test manually:")

@@ -40,7 +40,7 @@ def run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim,
     """
     # if checkpoint path is provided, load model
     if checkpoint_path and os.path.exists(checkpoint_path):
-        print(f"📥 Loading model from checkpoint: {checkpoint_path}")
+        print(f"Loading model from checkpoint: {checkpoint_path}")
         checkpoint = torch.load(checkpoint_path, map_location=device)
         if 'model_state_dict' in checkpoint:
             agent.model.load_state_dict(checkpoint['model_state_dict'])
@@ -50,7 +50,7 @@ def run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim,
             agent.model.load_state_dict(checkpoint['state_dict'])
         else:
             agent.model.load_state_dict(checkpoint)
-        print("✅ Model loaded from checkpoint")
+        print("Model loaded from checkpoint")
     
     agent.model.eval()
     
@@ -58,7 +58,7 @@ def run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim,
     num_test_days = min(len(test_days), 7)
     test_days = test_days[:num_test_days]
     
-    print(f"\n🧪 Running test on {len(test_days)} days")
+    print(f"\nRunning test on {len(test_days)} days")
     
     all_test_metrics = {
         'test_pnl': [],
@@ -79,7 +79,7 @@ def run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim,
             max_start = n - cfg.env.episode_len_events - 2
             
             if max_start <= T:
-                print(f"   ⚠️  Day {day_idx + 1} too short, skipping")
+                print(f"   WARNING: Day {day_idx + 1} too short, skipping")
                 continue
             
             # run several episodes on each day 
@@ -136,11 +136,33 @@ def run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim,
                     if day_idx == 0 and ep == 0:
                         prices_buf.append({
                             'mid_price': info.get('mid_price', 0.0),
-                            'agent_bid': info.get('agent_bid', 0.0),
-                            'agent_ask': info.get('agent_ask', 0.0),
+                            'agent_bid': info.get('agent_bid'),
+                            'agent_ask': info.get('agent_ask'),
                             'market_bid': info.get('market_bid', 0.0),
                             'market_ask': info.get('market_ask', 0.0),
+                            'quote_bid': info.get('quote_bid', True),
+                            'quote_ask': info.get('quote_ask', True),
                         })
+                        
+                        # for trades visualization
+                        executed_trades = info.get('executed_trades', [])
+                        if not hasattr(env, '_test_trades_buf'):
+                            env._test_trades_buf = []
+                        if executed_trades:
+                            env._test_trades_buf.append({
+                                'mid_price': info.get('mid_price', 0.0),
+                                'market_bid': info.get('market_bid', 0.0),
+                                'market_ask': info.get('market_ask', 0.0),
+                                'trades': [{'side': side, 'price': price, 'volume': vol} 
+                                          for side, price, vol in executed_trades]
+                            })
+                        else:
+                            env._test_trades_buf.append({
+                                'mid_price': info.get('mid_price', 0.0),
+                                'market_bid': info.get('market_bid', 0.0),
+                                'market_ask': info.get('market_ask', 0.0),
+                                'trades': []
+                            })
                     
                     if done:
                         break
@@ -167,7 +189,7 @@ def run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim,
             print(f"      Episodes run: {episodes_run}/{num_episodes_per_day}, skipped: {episodes_skipped}")
             
             if episodes_run == 0:
-                print(f"      ⚠️  WARNING: No episodes completed for day {day_idx + 1}!")
+                print(f"      WARNING: No episodes completed for day {day_idx + 1}!")
                 continue
                 
             for key in day_metrics:
@@ -191,7 +213,7 @@ def run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim,
     if len(all_test_prices) > 0:
         logger.log_prices_plot(all_test_prices, step=0, prefix="test_")
     
-    print(f"\n📊 Test results:")
+    print(f"\nTest results:")
     for key, value in final_test_metrics.items():
         print(f"   {key}: {value:.6f}")
     
@@ -205,7 +227,7 @@ def main(cfg: DictConfig):
     
     # load test data
     print("\n" + "="*60)
-    print("📊 LOADING DATA FOR TEST")
+    print("LOADING DATA FOR TEST")
     test_days = parse_split(cfg.data, "test")
     train_days = parse_split(cfg.data, "train")  
     
@@ -213,9 +235,9 @@ def main(cfg: DictConfig):
         attach_dyn(train_days, cfg)
         attach_dyn(test_days, cfg)
     
-    print(f"\n✅ Data loaded:")
-    print(f"   🟢 TRAIN (for normalization): {len(train_days)} days")
-    print(f"   🔴 TEST: {len(test_days)} days")
+    print(f"\nData loaded:")
+    print(f"   TRAIN (for normalization): {len(train_days)} days")
+    print(f"   TEST: {len(test_days)} days")
     print("="*60 + "\n")
     
     # fit normalization on train data
@@ -248,7 +270,7 @@ def main(cfg: DictConfig):
     dyn_dim = 0 if (len(train_days) == 0 or train_days[0].get("dyn") is None) else train_days[0]["dyn"].shape[1]
     
     device = get_device(cfg.train.device)
-    print(f"🖥️  Using device: {device}")
+    print(f"Using device: {device}")
     
     # main -----------------------------------------------------
     model = AttnLOB(cfg.data.window_T, 2*cfg.data.levels+2*cfg.data.levels, cfg.model.hid, 
@@ -258,7 +280,7 @@ def main(cfg: DictConfig):
     
     checkpoint_path = getattr(cfg.train, 'checkpoint_path', None)
     if not checkpoint_path or not os.path.exists(checkpoint_path):
-        print("❌ ERROR: Checkpoint path not specified!")
+        print("ERROR: Checkpoint path not specified!")
         print("   Usage: python src/eval.py train.checkpoint_path=path/to/checkpoint.pth")
         return
     
@@ -266,7 +288,7 @@ def main(cfg: DictConfig):
     run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim, device, checkpoint_path)
     
     logger.close()
-    print("\n✅ Test completed!")
+    print("\nTest completed!")
 
 
 if __name__ == "__main__":

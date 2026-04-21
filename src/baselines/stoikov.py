@@ -23,7 +23,15 @@ class StoikovPolicy:
     
     def act(self, state, env_config=None):
         inv = state.get('inv', 0.0) if isinstance(state, dict) else 0.0
-        inv_normalized = np.clip(inv / (self.max_inv_units * 100), -1.0, 1.0)
+        min_trade_unit = 1.0
+        if env_config is not None:
+            if hasattr(env_config, "min_trade_unit"):
+                min_trade_unit = float(env_config.min_trade_unit)
+            elif isinstance(env_config, dict) and "min_trade_unit" in env_config:
+                min_trade_unit = float(env_config["min_trade_unit"])
+
+        max_inv_abs = max(1e-8, float(self.max_inv_units) * min_trade_unit)
+        inv_normalized = np.clip(inv / max_inv_abs, -1.0, 1.0)
         
         bias = self.inv_sensitivity * abs(inv_normalized) * np.sign(-inv_normalized)
         bias = np.clip(bias, 0.0, 1.0)  # Map to [0, 1]

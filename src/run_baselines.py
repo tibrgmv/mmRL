@@ -1,4 +1,5 @@
 import os
+import csv
 import warnings
 import numpy as np
 import matplotlib.pyplot as plt
@@ -20,7 +21,77 @@ from baselines.stoikov import StoikovPolicy
 from baselines.avellaneda_stoikov import AvellanedaStoikovPolicy
 
 
-def run_episode(policy, day, env, cfg, t0, T):
+def _append_trade_rows(trade_log, executed_trades, timestamp):
+    """Append trades as (timestamp, price, volume, direction +/-)."""
+    for side, price, volume in executed_trades:
+        direction = 1 if str(side).lower() == "buy" else -1
+        trade_log.append((int(timestamp), float(price), float(volume), direction))
+
+
+def _safe_strategy_name(name):
+    safe_name = name.replace('(', '').replace(')', '').replace(',', '').replace(' ', '_').replace('=', '_')
+    return ''.join(c if c.isalnum() or c in ('_', '-') else '_' for c in safe_name)
+
+
+def _update_realized_pnl_from_trades(executed_trades, long_lots, short_lots):
+    """
+    Update FIFO lots and return realized PnL from executed trades.
+    Each lot: [price, volume].
+    """
+    realized = 0.0
+    for side, price, volume in executed_trades:
+        px = float(price)
+        vol_left = float(volume)
+        if vol_left <= 0:
+            continue
+
+        side_l = str(side).lower()
+        if side_l == "buy":
+            # First close existing shorts (buy to cover).
+            while vol_left > 0 and short_lots:
+                entry_px, entry_vol = short_lots[0]
+                close_vol = min(vol_left, entry_vol)
+                realized += (entry_px - px) * close_vol
+                entry_vol -= close_vol
+                vol_left -= close_vol
+                if entry_vol <= 1e-12:
+                    short_lots.pop(0)
+                else:
+                    short_lots[0][1] = entry_vol
+            if vol_left > 0:
+                long_lots.append([px, vol_left])
+        else:
+            # Sell: first close existing longs.
+            while vol_left > 0 and long_lots:
+                entry_px, entry_vol = long_lots[0]
+                close_vol = min(vol_left, entry_vol)
+                realized += (px - entry_px) * close_vol
+                entry_vol -= close_vol
+                vol_left -= close_vol
+                if entry_vol <= 1e-12:
+                    long_lots.pop(0)
+                else:
+                    long_lots[0][1] = entry_vol
+            if vol_left > 0:
+                short_lots.append([px, vol_left])
+
+    return realized
+
+
+def _liquidate_open_lots(last_mid_price, long_lots, short_lots):
+    """Force-close all open lots at last mid and return realized PnL."""
+    px = float(last_mid_price)
+    realized = 0.0
+    for entry_px, entry_vol in long_lots:
+        realized += (px - float(entry_px)) * float(entry_vol)
+    for entry_px, entry_vol in short_lots:
+        realized += (float(entry_px) - px) * float(entry_vol)
+    long_lots.clear()
+    short_lots.clear()
+    return realized
+
+
+def run_episode(policy, day, env, cfg, t0, T, trade_log=None):
     """Runs a single episode from t0."""
     n = len(day["mid"])
     max_start = n - cfg.env.episode_len_events - 2
@@ -28,7 +99,14 @@ def run_episode(policy, day, env, cfg, t0, T):
         return None
     
     sl_env = slice(t0, t0 + cfg.env.episode_len_events + 1)
-    state = env.reset(day["mid"][sl_env], day["bidp"][sl_env, 0], day["askp"][sl_env, 0])
+    state = env.reset(
+        day["mid"][sl_env],
+        day["bidp"][sl_env, 0],
+        day["askp"][sl_env, 0],
+        day["trade_price"][sl_env],
+        day["bidv"][sl_env, 0],
+        day["askv"][sl_env, 0],
+    )
     
     episode_len_actual = min(cfg.env.episode_len_events, n - t0 - 1)
     if episode_len_actual <= 0:
@@ -37,6 +115,8 @@ def run_episode(policy, day, env, cfg, t0, T):
     for t in range(episode_len_actual):
         action = policy.act(state, cfg.env)
         state, r, done, info = env.step(action)
+        if trade_log is not None:
+            _append_trade_rows(trade_log, info.get("executed_trades", []), t0 + t)
         
         if done:
             break
@@ -53,6 +133,7 @@ def run_strategy(policy, days, env, cfg, num_runs, T, seeds=None):
     Uses maximum number of episodes with different seeds.
     """
     pnl_list = []
+    trades_log = []
     
     # calculate total possible episodes across all days
     total_possible_episodes = 0
@@ -83,7 +164,7 @@ def run_strategy(policy, days, env, cfg, num_runs, T, seeds=None):
         
         t0 = np.random.randint(T, max_start)
         
-        pnl = run_episode(policy, day, env, cfg, t0, T)
+        pnl = run_episode(policy, day, env, cfg, t0, T, trade_log=trades_log)
         
         if pnl is not None:
             pnl_list.append(pnl)
@@ -91,10 +172,106 @@ def run_strategy(policy, days, env, cfg, num_runs, T, seeds=None):
         if (run_idx + 1) % 10 == 0:
             print(f"{run_idx + 1}/{num_runs} ", end="", flush=True)
     
-    return pnl_list
+    return pnl_list, trades_log
 
 
-def plot_distributions(results_dict, output_dir):
+def run_strategy_sequential_full_test(policy, days, env, cfg, T):
+    """
+    Runs policy sequentially on the full test set (day-by-day) without sampling.
+
+    One episode is executed per day from index T to the end of that day.
+    """
+    pnl_list = []
+    trades_log = []
+    pnl_curve_points = []
+    realized_curve_points = []
+    inv_curve_points = []
+    original_episode_len = env.episode_len
+
+    print(f"   Running sequential full-test episodes on {len(days)} day(s)")
+
+    cumulative_offset = 0.0
+    realized_cumulative_offset = 0.0
+    global_point_idx = 0
+
+    for day_idx, day in enumerate(days):
+        n = len(day["mid"])
+        if n <= T + 1:
+            print(f"   Day {day_idx + 1}: skipped (too short)")
+            continue
+
+        t0 = T
+        sl_env = slice(t0, n)
+        series_len = n - t0
+        if series_len <= 1:
+            print(f"   Day {day_idx + 1}: skipped (empty after T)")
+            continue
+
+        env.episode_len = series_len - 1
+
+        state = env.reset(
+            day["mid"][sl_env],
+            day["bidp"][sl_env, 0],
+            day["askp"][sl_env, 0],
+            day["trade_price"][sl_env],
+            day["bidv"][sl_env, 0],
+            day["askv"][sl_env, 0],
+        )
+
+        long_lots = []
+        short_lots = []
+        day_realized_pnl = 0.0
+        last_info = None
+        for t in range(series_len - 1):
+            action = policy.act(state, cfg.env)
+            state, r, done, info = env.step(action)
+            last_info = info
+            executed_trades = info.get("executed_trades", [])
+            _append_trade_rows(trades_log, executed_trades, t0 + t)
+            day_realized_pnl += _update_realized_pnl_from_trades(executed_trades, long_lots, short_lots)
+
+            # record per-step PnL/inventory progression.
+            pnl_norm = float(info["pnl"]) / max(float(env.initial_price), 1.0)
+            realized_norm = day_realized_pnl / max(float(env.initial_price), 1.0)
+            inv_now = float(state.get("inv", 0.0)) if isinstance(state, dict) else 0.0
+            pnl_curve_points.append((global_point_idx, cumulative_offset + pnl_norm))
+            realized_curve_points.append((global_point_idx, realized_cumulative_offset + realized_norm))
+            inv_curve_points.append((global_point_idx, inv_now))
+            global_point_idx += 1
+            if done:
+                break
+
+        em = env.episode_metrics()
+        pnl = em.get("pnl", em["final_value"])
+        pnl_list.append(pnl)
+
+        if last_info is not None:
+            day_realized_pnl += _liquidate_open_lots(float(last_info.get("mid_price", 0.0)), long_lots, short_lots)
+
+
+        if last_info is not None and len(pnl_curve_points) == 0:
+            pnl_norm_end = float(last_info["pnl"]) / max(float(env.initial_price), 1.0)
+            realized_norm_end = day_realized_pnl / max(float(env.initial_price), 1.0)
+            pnl_curve_points.append((global_point_idx, cumulative_offset + pnl_norm_end))
+            realized_curve_points.append((global_point_idx, realized_cumulative_offset + realized_norm_end))
+            inv_curve_points.append((global_point_idx, 0.0))
+            global_point_idx += 1
+        print(f"   Day {day_idx + 1}: done, pnl={pnl:.6f}")
+
+        cumulative_offset += pnl
+        realized_cumulative_offset += day_realized_pnl / max(float(env.initial_price), 1.0)
+
+    env.episode_len = original_episode_len
+    return pnl_list, trades_log, pnl_curve_points, realized_curve_points, inv_curve_points
+
+
+def plot_distributions(
+    results_dict,
+    output_dir,
+    cumulative_series_by_strategy=None,
+    realized_series_by_strategy=None,
+    inventory_series_by_strategy=None,
+):
     os.makedirs(output_dir, exist_ok=True)
     
     sns.set_style("whitegrid")
@@ -124,8 +301,7 @@ def plot_distributions(results_dict, output_dir):
             ax.legend()
             ax.grid(True, alpha=0.3)
             
-            safe_name = name.replace('(', '').replace(')', '').replace(',', '').replace(' ', '_').replace('=', '_')
-            safe_name = ''.join(c if c.isalnum() or c in ('_', '-') else '_' for c in safe_name)
+            safe_name = _safe_strategy_name(name)
             plt.tight_layout()
             plt.savefig(os.path.join(output_dir, f'histogram_{safe_name}.png'), dpi=300, bbox_inches='tight')
             plt.close()
@@ -200,6 +376,115 @@ def plot_distributions(results_dict, output_dir):
         plt.tight_layout()
         plt.savefig(os.path.join(output_dir, 'pnl_distributions_violin.png'), dpi=300, bbox_inches='tight')
         plt.close()
+
+    # cumulative pnl (individual) --------------------------------------------------
+    for name, pnl_list in results_dict.items():
+        if len(pnl_list) > 0:
+            safe_name = _safe_strategy_name(name)
+            series_realized_points = None
+            if realized_series_by_strategy is not None:
+                series_realized_points = realized_series_by_strategy.get(name)
+            has_two_pnl = bool(series_realized_points)
+            if has_two_pnl:
+                fig, (ax, ax_real) = plt.subplots(2, 1, figsize=(10, 8), sharex=True)
+            else:
+                fig, ax = plt.subplots(figsize=(10, 6))
+
+            series_points = None
+            if cumulative_series_by_strategy is not None:
+                series_points = cumulative_series_by_strategy.get(name)
+
+            if series_points:
+                # series_points: list[(point_idx, cumulative_pnl)]
+                x = np.asarray([p[0] for p in series_points], dtype=np.int64)
+                y = np.asarray([p[1] for p in series_points], dtype=np.float64)
+                ax.plot(x, y, linewidth=2, color='darkorange')
+                ax.set_xlabel('Point index', fontsize=12)
+                plot_title = f'Cumulative PnL by fills: {name}'
+            else:
+                cumulative = np.cumsum(np.asarray(pnl_list, dtype=np.float64))
+                x = np.arange(1, len(cumulative) + 1)
+                y = cumulative
+                ax.plot(x, y, linewidth=2, color='darkorange')
+                ax.set_xlabel('Episode index', fontsize=12)
+                plot_title = f'Cumulative PNL: {name}'
+
+            ax.axhline(0.0, color='black', linestyle='--', linewidth=1, alpha=0.7)
+            ax.set_ylabel('Cumulative PNL', fontsize=12)
+            ax.set_title(plot_title, fontsize=14, fontweight='bold')
+            ax.grid(True, alpha=0.3)
+
+            final_cum = float(y[-1]) if len(y) else 0.0
+            ax.text(
+                0.02, 0.98,
+                f'Final cumulative PNL: {final_cum:.6f}',
+                transform=ax.transAxes,
+                fontsize=10,
+                verticalalignment='top',
+                bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5),
+            )
+
+            if has_two_pnl:
+                x_real = np.asarray([p[0] for p in series_realized_points], dtype=np.int64)
+                y_real = np.asarray([p[1] for p in series_realized_points], dtype=np.float64)
+                ax_real.plot(x_real, y_real, linewidth=1.8, color="#1f77b4")
+                ax_real.axhline(0.0, color='black', linestyle='--', linewidth=1, alpha=0.7)
+                ax_real.set_ylabel('Realized Cumulative PNL', fontsize=11)
+                ax_real.set_xlabel('Point index' if cumulative_series_by_strategy is not None else 'Episode index', fontsize=12)
+                ax_real.grid(True, alpha=0.3)
+            else:
+                ax.set_xlabel('Point index' if cumulative_series_by_strategy is not None else 'Episode index', fontsize=12)
+
+            plt.tight_layout()
+            plt.savefig(os.path.join(output_dir, f'cumulative_pnl_{safe_name}.png'), dpi=300, bbox_inches='tight')
+            plt.close()
+            print(f"  Saved individual cumulative plot: cumulative_pnl_{safe_name}.png")
+
+    # cumulative pnl comparison -----------------------------------------------------
+    fig, ax = plt.subplots(figsize=(12, 6))
+    plotted_any_series = False
+    for name, pnl_list in results_dict.items():
+        if len(pnl_list) > 0:
+            series_points = None
+            if cumulative_series_by_strategy is not None:
+                series_points = cumulative_series_by_strategy.get(name)
+
+            if cumulative_series_by_strategy is not None and series_points:
+                x = np.asarray([p[0] for p in series_points], dtype=np.int64)
+                y = np.asarray([p[1] for p in series_points], dtype=np.float64)
+                ax.plot(x, y, linewidth=2, label=name)
+                plotted_any_series = True
+            elif cumulative_series_by_strategy is None:
+                cumulative = np.cumsum(np.asarray(pnl_list, dtype=np.float64))
+                x = np.arange(1, len(cumulative) + 1)
+                ax.plot(x, cumulative, linewidth=2, label=name)
+                plotted_any_series = True
+            # else: in sequential mode but a strategy has no series -> skip
+
+    if not plotted_any_series and cumulative_series_by_strategy is not None:
+        # Fallback: at least show the old episode-index cumulative plots.
+        for name, pnl_list in results_dict.items():
+            if len(pnl_list) > 0:
+                cumulative = np.cumsum(np.asarray(pnl_list, dtype=np.float64))
+                x = np.arange(1, len(cumulative) + 1)
+                ax.plot(x, cumulative, linewidth=2, label=name)
+        plotted_any_series = True
+
+    if plotted_any_series:
+        ax.axhline(0.0, color='black', linestyle='--', linewidth=1, alpha=0.7)
+        ax.set_xlabel('Episode index' if cumulative_series_by_strategy is None else 'Point index', fontsize=12)
+        ax.set_ylabel('Cumulative PNL', fontsize=12)
+        ax.set_title(
+            'Cumulative PNL by strategy' if cumulative_series_by_strategy is None
+            else 'Cumulative PnL by fills (sequential full test)',
+            fontsize=14,
+            fontweight='bold',
+        )
+        ax.legend()
+        ax.grid(True, alpha=0.3)
+        plt.tight_layout()
+        plt.savefig(os.path.join(output_dir, 'cumulative_pnl_comparison.png'), dpi=300, bbox_inches='tight')
+        plt.close()
     
     # statistics summary ----------------------------------------------------------
     stats_summary = []
@@ -271,38 +556,80 @@ def main(cfg: DictConfig):
     T = cfg.data.window_T
     
     strategies = [
-        SimpleFixedPolicy(bias_offset=0.2, spread_offset=0.2),
-        SimpleFixedPolicy(bias_offset=0.0, spread_offset=0.3),  # Another fixed variant
-        StoikovPolicy(inv_sensitivity=0.5, base_spread=0.3, max_inv_units=cfg.env.max_inventory_units),
-        AvellanedaStoikovPolicy(gamma=1.0, kappa=0.5, sigma=0.02),  # Increased gamma and sigma for more visible adjustments
+        SimpleFixedPolicy(bias_offset=0.05, spread_offset=0.05),
+        SimpleFixedPolicy(bias_offset=0.0, spread_offset=0.02),   
+        StoikovPolicy(inv_sensitivity=0.25, base_spread=0.06, max_inv_units=cfg.env.max_inventory_units),
+        AvellanedaStoikovPolicy(gamma=0.35, kappa=0.5, sigma=0.01),
     ]
     
     # configuration
     num_runs = getattr(cfg.train, 'baseline_runs', 200)
     base_seed = cfg.train.seed if hasattr(cfg.train, 'seed') else 42
+    baseline_mode = getattr(cfg.train, 'baseline_mode', 'random')
+    lot_size_shares = getattr(cfg.env, 'lot_size_shares', None)
+    price_divisor = getattr(cfg.env, 'price_divisor', None)
     
     print(f"Configuration:")
     print(f"   Test days: {len(test_days_to_use)}")
     print(f"   Strategies: {len(strategies)}")
-    print(f"   Runs per strategy: {num_runs}")
-    print(f"   → All strategies tested on random episodes with different seeds")
+    print(f"   Baseline mode: {baseline_mode}")
+    print(f"   Trade unit (lots per fill): {cfg.env.min_trade_unit}")
+    if lot_size_shares is not None:
+        print(f"   Lot size (shares): {lot_size_shares}")
+    if price_divisor is not None:
+        print(f"   Price divisor (raw -> rub): /{price_divisor}")
+    if baseline_mode == "random":
+        print(f"   Runs per strategy: {num_runs}")
+        print(f"   → All strategies tested on random episodes with different seeds")
+    elif baseline_mode == "sequential_full_test":
+        print("   → Each strategy runs sequentially over each full test day (from T to end)")
+    else:
+        raise ValueError(
+            f"Unknown train.baseline_mode='{baseline_mode}'. "
+            f"Supported: ['random', 'sequential_full_test']"
+        )
     print()
     
     # add random quoting strategy for comparison
-    strategies.append(SimpleFixedPolicy(bias_offset=0.2, spread_offset=0.2, random_quote=True, random_scale=0.1))
+    strategies.append(
+        SimpleFixedPolicy(
+            bias_offset=0.05,
+            spread_offset=0.05,
+            random_quote=True,
+            random_scale=0.03,
+        )
+    )
     
     results_dict = {}
+    trades_by_strategy = {}
+    cumulative_series_by_strategy = {}
+    realized_series_by_strategy = {}
+    inventory_series_by_strategy = {}
     
     for strategy_idx, strategy in enumerate(strategies):
         strategy_name = strategy.get_name()
         print(f"\nRunning strategy: {strategy_name}")
         
-        # use different seeds for each strategy
-        strategy_seeds = [base_seed + strategy_idx * 10000 + i for i in range(num_runs)]
-        pnl_list = run_strategy(strategy, test_days_to_use, env, cfg, num_runs, T, strategy_seeds)
+        if baseline_mode == "random":
+            # use different seeds for each strategy
+            strategy_seeds = [base_seed + strategy_idx * 10000 + i for i in range(num_runs)]
+            pnl_list, strategy_trades = run_strategy(
+                strategy, test_days_to_use, env, cfg, num_runs, T, strategy_seeds
+            )
+        else:
+            pnl_list, strategy_trades, pnl_curve_points, realized_curve_points, inv_curve_points = run_strategy_sequential_full_test(
+                strategy, test_days_to_use, env, cfg, T
+            )
         
         if len(pnl_list) > 0:
             results_dict[strategy_name] = pnl_list
+            trades_by_strategy[strategy_name] = strategy_trades
+            if baseline_mode == "sequential_full_test" and pnl_curve_points:
+                cumulative_series_by_strategy[strategy_name] = pnl_curve_points
+            if baseline_mode == "sequential_full_test" and realized_curve_points:
+                realized_series_by_strategy[strategy_name] = realized_curve_points
+            if baseline_mode == "sequential_full_test" and inv_curve_points:
+                inventory_series_by_strategy[strategy_name] = inv_curve_points
             print(f"\n   Completed: {len(pnl_list)} successful runs")
             print(f"   Mean PNL: {np.mean(pnl_list):.6f}")
             print(f"   Std PNL:  {np.std(pnl_list):.6f}")
@@ -313,12 +640,28 @@ def main(cfg: DictConfig):
     
     output_dir = os.path.join(os.getcwd(), "baseline_results")
     os.makedirs(output_dir, exist_ok=True)
+
+    # save baseline trades per strategy -------------------------------------------
+    for strategy_name, trade_rows in trades_by_strategy.items():
+        safe_name = _safe_strategy_name(strategy_name)
+        trades_path = os.path.join(output_dir, f"trades_{safe_name}.csv")
+        with open(trades_path, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["timestamp", "price", "volume", "direction"])
+            writer.writerows(trade_rows)
+        print(f"Trades saved: {trades_path} ({len(trade_rows)} rows)")
     
     print("\n" + "=" * 60)
     print("GENERATING PLOTS")
     print("=" * 60 + "\n")
     
-    plot_distributions(results_dict, output_dir)
+    plot_distributions(
+        results_dict,
+        output_dir,
+        cumulative_series_by_strategy=cumulative_series_by_strategy if baseline_mode == "sequential_full_test" else None,
+        realized_series_by_strategy=realized_series_by_strategy if baseline_mode == "sequential_full_test" else None,
+        inventory_series_by_strategy=inventory_series_by_strategy if baseline_mode == "sequential_full_test" else None,
+    )
     
     import pickle
     data_file = os.path.join(output_dir, 'pnl_data.pkl')

@@ -5,6 +5,9 @@ eval_every: 20
 early_stopping_patience: 10     # N of validations without improvement for early stopping 
 save_dir: ./runs
 
+baseline_runs: 200              # used in random mode for run_baselines
+baseline_mode: sequential_full_test           # random | sequential_full_test
+
 # for debugging/comparison:
 debug_simple_policy: false    
 simple_policy_action: [0.2, 0.2]  # [bias_offset, spread_offset] - fixed action values

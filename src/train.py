@@ -1,4 +1,5 @@
 import os
+import csv
 import warnings
 import numpy as np
 import torch
@@ -25,6 +26,7 @@ from utils.normalization import fit_znorm, apply_znorm, maxnorm
 from env.mm_env import MMEnv
 from model.attn_lob import AttnLOB
 from agent.ppo import PPO
+from utils.validation import validate_quotes
 
 
 # can be overridden via config: train.debug_simple_policy
@@ -160,6 +162,13 @@ def build_agent_state(inv, t, cfg, device):
     agent_state = torch.tensor([[inv, time_left]], dtype=torch.float32, device=device)
     return agent_state
 
+
+def _append_trade_rows(trade_log, executed_trades, timestamp):
+    """Append trades as (timestamp, price, volume, direction +/-)."""
+    for side, price, volume in executed_trades:
+        direction = 1 if str(side).lower() == "buy" else -1
+        trade_log.append((int(timestamp), float(price), float(volume), direction))
+
 def run_validation(agent, val_days, env, logger, step, cfg, norm_stats, levels, T, dyn_dim, device):
     """
     Runs validation on validation data with cumulative PNL.
@@ -179,8 +188,13 @@ def run_validation(agent, val_days, env, logger, step, cfg, norm_stats, levels, 
         'val_trades': [],
         'val_inv_mean': [],
         'val_inv_abs_mean': [],
+        'val_fill_ratio': [],
+        'val_partial_fill_rate': [],
+        'val_liquidity_limited_rate': [],
     }
     val_prices_all = []  # for plotting
+    val_trades_all = []  # for plotting executions
+    val_fill_all = []    # for plotting fill realism
     
     # run validation on several random episodes from val_days
     num_val_episodes = min(10, len(val_days))   
@@ -196,7 +210,14 @@ def run_validation(agent, val_days, env, logger, step, cfg, norm_stats, levels, 
             t0 = np.random.randint(T, max_start)
             sl_env = slice(t0, t0 + cfg.env.episode_len_events + 1)
             
-            state = env.reset(d["mid"][sl_env], d["bidp"][sl_env, 0], d["askp"][sl_env, 0])
+            state = env.reset(
+                d["mid"][sl_env],
+                d["bidp"][sl_env, 0],
+                d["askp"][sl_env, 0],
+                d["trade_price"][sl_env],
+                d["bidv"][sl_env, 0],
+                d["askv"][sl_env, 0],
+            )
             inv_cur = float(state["inv"])
             total_trades_ep = 0
             
@@ -210,6 +231,8 @@ def run_validation(agent, val_days, env, logger, step, cfg, norm_stats, levels, 
             )
             
             prices_buf = []
+            trades_buf = []
+            fill_buf = []
             inv_buf = []
             
             for t in range(episode_len_actual):
@@ -240,6 +263,19 @@ def run_validation(agent, val_days, env, logger, step, cfg, norm_stats, levels, 
                     'quote_bid': info.get('quote_bid', True),
                     'quote_ask': info.get('quote_ask', True),
                 })
+
+                executed_trades = info.get('executed_trades', [])
+                trades_buf.append({
+                    'mid_price': info.get('mid_price', 0.0),
+                    'market_bid': info.get('market_bid', 0.0),
+                    'market_ask': info.get('market_ask', 0.0),
+                    'trades': [{'side': side, 'price': price, 'volume': vol}
+                               for side, price, vol in executed_trades]
+                })
+                fill_buf.append({
+                    'requested_volume': info.get('step_requested_volume', 0.0),
+                    'executed_volume': info.get('step_executed_volume', 0.0),
+                })
                 
                 if done:
                     break
@@ -256,10 +292,15 @@ def run_validation(agent, val_days, env, logger, step, cfg, norm_stats, levels, 
             val_metrics['val_trades'].append(n_trades)
             val_metrics['val_inv_mean'].append(np.mean(inv_buf) if inv_buf else 0.0)
             val_metrics['val_inv_abs_mean'].append(np.mean(np.abs(inv_buf)) if inv_buf else 0.0)
+            val_metrics['val_fill_ratio'].append(em.get("fill_ratio", 0.0))
+            val_metrics['val_partial_fill_rate'].append(em.get("partial_fill_rate", 0.0))
+            val_metrics['val_liquidity_limited_rate'].append(em.get("liquidity_limited_rate", 0.0))
             
             # for plot 
             if val_ep == num_val_episodes - 1 and len(prices_buf) > 0:
                 val_prices_all = prices_buf
+                val_trades_all = trades_buf
+                val_fill_all = fill_buf
     
     # log average validation metrics
     val_log_dict = {}
@@ -274,6 +315,10 @@ def run_validation(agent, val_days, env, logger, step, cfg, norm_stats, levels, 
     
     if len(val_prices_all) > 0:
         logger.log_prices_plot(val_prices_all, step=step, prefix="val_")
+    if len(val_trades_all) > 0:
+        logger.log_trades_plot(val_trades_all, step=step, prefix="val_")
+    if len(val_fill_all) > 0:
+        logger.log_fill_plot(val_fill_all, step=step, prefix="val_")
     
     
     agent.model.train()  
@@ -289,7 +334,14 @@ def run_episode(agent, day, env, cfg, t0, T, norm_stats, levels, dyn_dim, device
         return None
     
     sl_env = slice(t0, t0 + cfg.env.episode_len_events + 1)
-    state = env.reset(day["mid"][sl_env], day["bidp"][sl_env, 0], day["askp"][sl_env, 0])
+    state = env.reset(
+        day["mid"][sl_env],
+        day["bidp"][sl_env, 0],
+        day["askp"][sl_env, 0],
+        day["trade_price"][sl_env],
+        day["bidv"][sl_env, 0],
+        day["askv"][sl_env, 0],
+    )
     inv_cur = float(state["inv"])
     
     episode_len_actual = min(cfg.env.episode_len_events, n - t0 - 1)
@@ -530,6 +582,23 @@ def main(cfg: DictConfig):
     print(f"   VAL:   {len(val_days)} days")
     print(f"   TEST:  {len(test_days)} days")
     print("="*60 + "\n")
+
+    # additional sanity checks on loaded data (mid / bid / ask / trades) ---
+    def _validate_days(days, split_name: str):
+        for d in days:
+            ctx = f"{split_name}:{d.get('path', '')}"
+            validate_quotes(
+                d["mid"],
+                d["best_bid"],
+                d["best_ask"],
+                trade_price=d["trade_price"],
+                max_rel_dev=getattr(cfg.data, "max_rel_dev", 0.30),
+                context=ctx,
+            )
+
+    _validate_days(train_days, "train")
+    _validate_days(val_days, "val")
+    _validate_days(test_days, "test")
     
     # check if simple policy mode is enabled 
     use_simple_policy = getattr(cfg.train, 'debug_simple_policy', DEBUG_SIMPLE_POLICY)
@@ -591,6 +660,7 @@ def main(cfg: DictConfig):
     patience = getattr(cfg.train, 'early_stopping_patience', 5)
     patience_counter = 0
     best_checkpoint_path = None
+    all_train_trades = []
 
     for upd in range(cfg.train.max_updates):
         d = np.random.choice(train_days)
@@ -602,7 +672,14 @@ def main(cfg: DictConfig):
         t0 = np.random.randint(T, max_start)
         sl_env = slice(t0, t0 + cfg.env.episode_len_events + 1)
 
-        state = env.reset(d["mid"][sl_env], d["bidp"][sl_env, 0], d["askp"][sl_env, 0])
+        state = env.reset(
+            d["mid"][sl_env],
+            d["bidp"][sl_env, 0],
+            d["askp"][sl_env, 0],
+            d["trade_price"][sl_env],
+            d["bidv"][sl_env, 0],
+            d["askv"][sl_env, 0],
+        )
         inv_cur = float(state["inv"])
         total_trades_ep = 0
 
@@ -616,6 +693,7 @@ def main(cfg: DictConfig):
         inv_buf = []
         prices_buf = []
         trades_buf = []  
+        fill_buf = []
 
         episode_len_actual = min(cfg.env.episode_len_events, n - t0 - 1)
         if episode_len_actual <= 0:
@@ -627,6 +705,8 @@ def main(cfg: DictConfig):
             for t in range(episode_len_actual):
                 act_np = fixed_action 
                 state, r, done, info = env.step(act_np)
+                executed_trades = info.get("executed_trades", [])
+                _append_trade_rows(all_train_trades, executed_trades, t0 + t)
                 
                 n_trades_step = info.get("n_trades_step", 0)
                 total_trades_ep += n_trades_step
@@ -716,6 +796,7 @@ def main(cfg: DictConfig):
                 
                 # for trades visualization
                 executed_trades = info.get('executed_trades', [])
+                _append_trade_rows(all_train_trades, executed_trades, t0 + t)
                 if executed_trades:
                     trades_buf.append({
                         'mid_price': info.get('mid_price', 0.0),
@@ -731,6 +812,10 @@ def main(cfg: DictConfig):
                         'market_ask': info.get('market_ask', 0.0),
                         'trades': []
                     })
+                fill_buf.append({
+                    'requested_volume': info.get('step_requested_volume', 0.0),
+                    'executed_volume': info.get('step_executed_volume', 0.0),
+                })
 
                 lob_buf.append(lob_seq.squeeze(0))  # [T, F]
                 agent_buf.append(agent_state.squeeze(0))  # [2]
@@ -821,6 +906,9 @@ def main(cfg: DictConfig):
                 pnlmap=pnlmap(pnl, em["mean_abs_pos"]),
                 pr=profit_ratio(pnl, em["gross_vol"]),
                 trades = n_trades,
+                fill_ratio=em.get("fill_ratio", 0.0),
+                partial_fill_rate=em.get("partial_fill_rate", 0.0),
+                liquidity_limited_rate=em.get("liquidity_limited_rate", 0.0),
             ),
             step=step,
         )
@@ -830,6 +918,8 @@ def main(cfg: DictConfig):
         
         if len(trades_buf) > 0:
             logger.log_trades_plot(trades_buf, step=step, prefix="train_")
+        if len(fill_buf) > 0:
+            logger.log_fill_plot(fill_buf, step=step, prefix="train_")
         
         # run validation periodically ------------------------------------
         if step % val_frequency == 0 and step > 0:
@@ -920,6 +1010,16 @@ def main(cfg: DictConfig):
     }
     torch.save(final_checkpoint_data, final_checkpoint_path)
     print(f"\nFinal checkpoint saved: {final_checkpoint_path}")
+
+    # save all executed trades from training -------------------------------------
+    trades_output_dir = os.path.join(os.getcwd(), "training_results")
+    os.makedirs(trades_output_dir, exist_ok=True)
+    trades_output_path = os.path.join(trades_output_dir, "train_all_trades.csv")
+    with open(trades_output_path, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["timestamp", "price", "volume", "direction"])
+        writer.writerows(all_train_trades)
+    print(f"All training trades saved: {trades_output_path} ({len(all_train_trades)} rows)")
     
     # use best checkpoint if available
     if best_checkpoint_path and os.path.exists(best_checkpoint_path):

@@ -40,7 +40,20 @@ class AvellanedaStoikovPolicy:
 
         time_left = max(0.0, 1.0 - (t / episode_len)) if episode_len > 0 else 1.0
         
-        max_inv = 10 * 100  # max_inventory_units * min_trade_unit
+        max_inventory_units = 10.0
+        min_trade_unit = 1.0
+        if env_config is not None:
+            if hasattr(env_config, "max_inventory_units"):
+                max_inventory_units = float(env_config.max_inventory_units)
+            elif isinstance(env_config, dict) and "max_inventory_units" in env_config:
+                max_inventory_units = float(env_config["max_inventory_units"])
+
+            if hasattr(env_config, "min_trade_unit"):
+                min_trade_unit = float(env_config.min_trade_unit)
+            elif isinstance(env_config, dict) and "min_trade_unit" in env_config:
+                min_trade_unit = float(env_config["min_trade_unit"])
+
+        max_inv = max(1e-8, max_inventory_units * min_trade_unit)
         inv_normalized = inv / max_inv if max_inv > 0 else 0.0
         inv_normalized = np.clip(inv_normalized, -1.0, 1.0)
         

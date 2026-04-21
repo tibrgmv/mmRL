@@ -1,11 +1,17 @@
-min_trade_unit: 100
+# - 1 simulator unit = 1 exchange lot
+# - HYDR lot size on MOEX: 1000 shares
+min_trade_unit: 1
 max_inventory_units: 10
 latency_events: 0
 episode_len_events: 2000
-fees_bps: 0
+fees_bps: 1             # transaction cost per executed notional (in bps)
 eta: 0.5
 zeta: 0.5            # Balanced inventory penalty (legacy, kept for compatibility)
 tick_size: 0.1       # minimum price step
+
+# Instrument scaling metadata (for reporting/conversion outside env):
+lot_size_shares: 1000
+price_divisor: 10000
 
 max_bias: 0.001      # 0.1% of price
 max_spread: 0.003    # 0.3% of price 
@@ -32,3 +38,16 @@ allow_deep_quotes: true   # Allow very deep quotes (0.3-1%)
 allow_no_quote: true      # Allow not quoting on a side
 deep_spread_min: 0.003    # 0.3% minimum for deep quotes
 deep_spread_max: 0.01     # 1% maximum for deep quotes 
+max_tob_volume: null       # hard cap for best bid/ask volumes used in fills 
+
+# Reward settings:
+# - full: current shaped reward 
+# - pnl_only: reward = only PnL terms (trade + unrealized)
+reward_mode: pnl_only
+reward_penalty_scale: 1.0
+
+# Realtime dashboard stream (consumed by src/dashboard_server.py)
+dashboard_enabled: false
+dashboard_stream_path: ".dashboard/events.jsonl"
+dashboard_reset_on_start: true
+dashboard_flush_interval_seconds: 0.25

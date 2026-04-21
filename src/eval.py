@@ -68,9 +68,14 @@ def run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim,
         'test_trades': [],
         'test_inv_mean': [],
         'test_inv_abs_mean': [],
+        'test_fill_ratio': [],
+        'test_partial_fill_rate': [],
+        'test_liquidity_limited_rate': [],
     }
     
     all_test_prices = []  #
+    all_test_trades = []
+    all_test_fill = []
     
     with torch.no_grad():
         for day_idx, d in enumerate(test_days):
@@ -92,6 +97,9 @@ def run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim,
                 'trades': [],
                 'inv_mean': [],
                 'inv_abs_mean': [],
+                'fill_ratio': [],
+                'partial_fill_rate': [],
+                'liquidity_limited_rate': [],
             }
             
             episodes_run = 0
@@ -101,7 +109,14 @@ def run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim,
                 t0 = np.random.randint(T, max_start)
                 sl_env = slice(t0, t0 + cfg.env.episode_len_events + 1)
                 
-                state = env.reset(d["mid"][sl_env], d["bidp"][sl_env, 0], d["askp"][sl_env, 0])
+                state = env.reset(
+                    d["mid"][sl_env],
+                    d["bidp"][sl_env, 0],
+                    d["askp"][sl_env, 0],
+                    d["trade_price"][sl_env],
+                    d["bidv"][sl_env, 0],
+                    d["askv"][sl_env, 0],
+                )
                 inv_cur = float(state["inv"])
                 
                 episode_len_actual = min(cfg.env.episode_len_events, n - t0 - 1)
@@ -115,6 +130,8 @@ def run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim,
                 )
                 
                 prices_buf = []
+                trades_buf = []
+                fill_buf = []
                 inv_buf = []
                 
                 for t in range(episode_len_actual):
@@ -143,26 +160,19 @@ def run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim,
                             'quote_bid': info.get('quote_bid', True),
                             'quote_ask': info.get('quote_ask', True),
                         })
-                        
-                        # for trades visualization
+
                         executed_trades = info.get('executed_trades', [])
-                        if not hasattr(env, '_test_trades_buf'):
-                            env._test_trades_buf = []
-                        if executed_trades:
-                            env._test_trades_buf.append({
-                                'mid_price': info.get('mid_price', 0.0),
-                                'market_bid': info.get('market_bid', 0.0),
-                                'market_ask': info.get('market_ask', 0.0),
-                                'trades': [{'side': side, 'price': price, 'volume': vol} 
-                                          for side, price, vol in executed_trades]
-                            })
-                        else:
-                            env._test_trades_buf.append({
-                                'mid_price': info.get('mid_price', 0.0),
-                                'market_bid': info.get('market_bid', 0.0),
-                                'market_ask': info.get('market_ask', 0.0),
-                                'trades': []
-                            })
+                        trades_buf.append({
+                            'mid_price': info.get('mid_price', 0.0),
+                            'market_bid': info.get('market_bid', 0.0),
+                            'market_ask': info.get('market_ask', 0.0),
+                            'trades': [{'side': side, 'price': price, 'volume': vol}
+                                       for side, price, vol in executed_trades]
+                        })
+                        fill_buf.append({
+                            'requested_volume': info.get('step_requested_volume', 0.0),
+                            'executed_volume': info.get('step_executed_volume', 0.0),
+                        })
                     
                     if done:
                         break
@@ -179,12 +189,17 @@ def run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim,
                 day_metrics['trades'].append(n_trades)
                 day_metrics['inv_mean'].append(np.mean(inv_buf) if inv_buf else 0.0)
                 day_metrics['inv_abs_mean'].append(np.mean(np.abs(inv_buf)) if inv_buf else 0.0)
+                day_metrics['fill_ratio'].append(em.get("fill_ratio", 0.0))
+                day_metrics['partial_fill_rate'].append(em.get("partial_fill_rate", 0.0))
+                day_metrics['liquidity_limited_rate'].append(em.get("liquidity_limited_rate", 0.0))
                 
                 episodes_run += 1
                 
                 # save prices for plot
                 if day_idx == 0 and ep == 0 and len(prices_buf) > 0:
                     all_test_prices = prices_buf
+                    all_test_trades = trades_buf
+                    all_test_fill = fill_buf
             
             print(f"      Episodes run: {episodes_run}/{num_episodes_per_day}, skipped: {episodes_skipped}")
             
@@ -212,6 +227,10 @@ def run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim,
     
     if len(all_test_prices) > 0:
         logger.log_prices_plot(all_test_prices, step=0, prefix="test_")
+    if len(all_test_trades) > 0:
+        logger.log_trades_plot(all_test_trades, step=0, prefix="test_")
+    if len(all_test_fill) > 0:
+        logger.log_fill_plot(all_test_fill, step=0, prefix="test_")
     
     print(f"\nTest results:")
     for key, value in final_test_metrics.items():

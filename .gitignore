@@ -21,3 +21,6 @@ gen_res_stat.txt
 baseline_results/
 КРАТКИЙ_ПЛАН.md
 report.tex
+.dashboard/
+dashboard-ui/node_modules/
+dashboard-ui/dist/

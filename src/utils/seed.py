@@ -23,6 +23,6 @@ def set_seed(s):
     try:
         torch.use_deterministic_algorithms(True, warn_only=True)
     except Exception as e:
-        print(f"WARNING: Could not enable all deterministic algorithms: {e}")
+        print(f"Warning: could not enable all deterministic algorithms: {e}")
         print("   Some operations may still be non-deterministic")
         torch.use_deterministic_algorithms(False)

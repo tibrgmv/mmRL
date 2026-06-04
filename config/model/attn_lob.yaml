@@ -1,7 +1,7 @@
-in_levels: ${data.levels}       # number of levels in the LOB
+in_levels: ${data.levels}       # number of LOB levels
 in_T: ${data.window_T}          # temporal window length
-hid: 48                         # hidden layer dimension 
-attn_heads: 2                   
-attn_dim: 96                    # feedforward layer dimension 
-dropout: 0.3                     
-concat_dynamic: ${data.features.use_dynamic}        # whether to use dynamic features
+hid: 48                         # hidden layer dimension
+attn_heads: 2
+attn_dim: 256                   # transformer feedforward dim
+dropout: 0.05                   # low dropout for RL stability
+concat_dynamic: ${data.features.use_dynamic}

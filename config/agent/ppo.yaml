@@ -1,17 +1,22 @@
 algo: ppo
-gamma: 0.99             # discount factor for future rewards
-gae_lambda: 0.95        # bias-variance trade-off
-clip_ratio: 0.25        # clipping for PPO update 
 
-vf_coef: 0.5            # value function loss weight
-ent_coef: 0.2           # exploration bonus
+# discount & advantage estimation =================================
+gamma: 0.99              # reward discount factor
+gae_lambda: 0.95         # GAE bias-variance tradeoff (1 = MC, 0 = TD(0))
+clip_ratio: 0.2          # PPO policy ratio clip ε
 
-steps_per_update: 4096
-minibatch_size: 256
-epochs: 3               
+# loss weights
+vf_coef: 0.5             # value loss coefficient
+ent_coef: 0.003          # exploration bonus
 
-lr: 5e-5                
-weight_decay: 2e-4       
-lr_decay: true  
-lr_decay_steps: 200  
-lr_decay_rate: 0.95  
+# rollout & optimization
+steps_per_update: 4096   # env steps collected before each PPO update
+minibatch_size: 256      # SGD minibatch size per epoch
+epochs: 8                # passes over rollout buffer per update
+
+# optimizer
+lr: 5e-4                  
+weight_decay: 0.0        
+lr_decay: true              
+lr_decay_steps: 25000     
+lr_decay_rate: 0.95       

@@ -1,5 +1,6 @@
 import os
 import csv
+import time
 import warnings
 import numpy as np
 import torch
@@ -22,11 +23,18 @@ from utils.logger import Logger
 from utils.metrics import nd_pnl, pnlmap, profit_ratio
 from data.parser_csv import parse_split
 from utils.dyn_features import stack_dynamic
-from utils.normalization import fit_znorm, apply_znorm, maxnorm
+from utils.normalization import (
+    apply_znorm,
+    fit_lob_znorm_stats,
+    fit_znorm,
+    maxnorm,
+    preprocess_lob_window,
+)
 from env.mm_env import MMEnv
 from model.attn_lob import AttnLOB
 from agent.ppo import PPO
 from utils.validation import validate_quotes
+from utils.dashboard_stream import write_validation_event, write_ppo_event
 
 
 # can be overridden via config: train.debug_simple_policy
@@ -46,7 +54,47 @@ def attach_dyn(days, cfg):
         d["dyn"] = stack_dynamic(d["mid"], d["trade_dir"], d["trade_size"], d["askv"], d["bidv"],
                                  cfg.data.features.rv_windows, cfg.data.features.rsi_windows,
                                  cfg.data.features.ofi_windows, cfg.data.features.osi_windows)
-        
+
+
+def fit_dyn_norm(train_days):
+    """Fit z-norm statistics for dynamic features across all train days."""
+    arrs = [d["dyn"] for d in train_days if d.get("dyn") is not None]
+    if not arrs:
+        return None, None
+    return fit_znorm(np.concatenate(arrs, axis=0))
+
+
+def apply_dyn_norm(days, dyn_norm_stats):
+    if dyn_norm_stats is None or dyn_norm_stats[0] is None:
+        return
+    m, s = dyn_norm_stats
+    for d in days:
+        if d.get("dyn") is not None:
+            d["dyn"] = apply_znorm(d["dyn"].astype(np.float32), m, s).astype(np.float32)
+
+
+def env_reset_kwargs(day, sl_env, vwap_levels=None):
+    """Construct kwargs for MMEnv.reset, optionally including multi-level ladder data."""
+    kwargs = dict(
+        mid=day["mid"][sl_env],
+        best_bid=day["bidp"][sl_env, 0],
+        best_ask=day["askp"][sl_env, 0],
+        trade_price=day["trade_price"][sl_env],
+        best_bid_vol=day["bidv"][sl_env, 0],
+        best_ask_vol=day["askv"][sl_env, 0],
+        data_ts=day["data_ts"][sl_env] if day.get("data_ts") is not None else None,
+    )
+    if vwap_levels is not None and vwap_levels > 0:
+        L = int(vwap_levels)
+        kwargs["ask_prices"] = day["askp"][sl_env, :L]
+        kwargs["ask_volumes"] = day["askv"][sl_env, :L]
+        kwargs["bid_prices"] = day["bidp"][sl_env, :L]
+        kwargs["bid_volumes"] = day["bidv"][sl_env, :L]
+    if day.get("trade_size") is not None:
+        kwargs["trade_size"] = day["trade_size"][sl_env]
+    return kwargs
+
+
 def build_lob_window(day, idx, levels, T, norm_stats, device):
     """Single window - for backward compatibility"""
     n = len(day["mid"])
@@ -60,31 +108,13 @@ def build_lob_window(day, idx, levels, T, norm_stats, device):
         start = end - T
     sl = slice(start, end)
 
-    lob = np.concatenate(
-        [
-            day["askp"][sl, :levels],
-            day["askv"][sl, :levels],
-            day["bidp"][sl, :levels],
-            day["bidv"][sl, :levels],
-        ],
-        axis=1,
+    X = preprocess_lob_window(
+        day["askp"][sl, :levels],
+        day["askv"][sl, :levels],
+        day["bidp"][sl, :levels],
+        day["bidv"][sl, :levels],
+        norm_stats,
     )
-
-    lobp = np.diff(
-        np.log(np.clip(lob[:, :levels] + 1e-9, 1e-9, None)),
-        axis=0,
-        prepend=lob[:1, :levels],
-    )
-    lobv = maxnorm(lob[:, levels:], None, 1e-6)
-    X = np.concatenate([lobp, lobv], axis=1)
-
-    if norm_stats is not None:
-        m, s = norm_stats
-        X = apply_znorm(X, m, s)
-    
-    # check for NaN and inf in data
-    if np.isnan(X).any() or np.isinf(X).any():
-        X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
 
     lob_seq = torch.tensor(X.astype(np.float32), dtype=torch.float32).unsqueeze(0).to(device, non_blocking=True)
 
@@ -112,36 +142,19 @@ def build_lob_windows_batch(day, indices, levels, T, norm_stats, device):
             start = end - T
         sl = slice(start, end)
 
-        lob = np.concatenate(
-            [
+        lob_windows.append(
+            (
                 day["askp"][sl, :levels],
                 day["askv"][sl, :levels],
                 day["bidp"][sl, :levels],
                 day["bidv"][sl, :levels],
-            ],
-            axis=1,
+            )
         )
-        lob_windows.append(lob)
     
     # vectorized processing of all windows
     X_batch = []
-    for lob in lob_windows:
-        lobp = np.diff(
-            np.log(np.clip(lob[:, :levels] + 1e-9, 1e-9, None)),
-            axis=0,
-            prepend=lob[:1, :levels],
-        )
-        lobv = maxnorm(lob[:, levels:], None, 1e-6)
-        X = np.concatenate([lobp, lobv], axis=1)
-        
-        if norm_stats is not None:
-            m, s = norm_stats
-            X = apply_znorm(X, m, s)
-        
-        if np.isnan(X).any() or np.isinf(X).any():
-            X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
-        
-        X_batch.append(X)
+    for askp, askv, bidp, bidv in lob_windows:
+        X_batch.append(preprocess_lob_window(askp, askv, bidp, bidv, norm_stats))
     
     # one large tensor instead of many small ones
     X_array = np.stack(X_batch, axis=0)  # [num_windows, T, F]
@@ -156,29 +169,79 @@ def build_lob_windows_batch(day, indices, levels, T, norm_stats, device):
     
     return lob_tensor, dyn_tensor
 
-def build_agent_state(inv, t, cfg, device):
+def build_agent_state(inv, t, cfg, device, max_inv=None):
     episode_len = cfg.env.episode_len_events
-    time_left = (episode_len - t) / episode_len
-    agent_state = torch.tensor([[inv, time_left]], dtype=torch.float32, device=device)
-    return agent_state
+    time_left = max(0.0, (episode_len - t) / max(episode_len, 1))
+    if max_inv is None:
+        max_inv = float(cfg.env.max_inventory_units * cfg.env.min_trade_unit)
+    inv_norm = float(inv) / max(float(max_inv), 1e-8)
+    inv_norm = float(np.clip(inv_norm, -1.0, 1.0))
+    return torch.tensor([[inv_norm, time_left]], dtype=torch.float32, device=device)
 
 
 def _append_trade_rows(trade_log, executed_trades, timestamp):
     """Append trades as (timestamp, price, volume, direction +/-)."""
-    for side, price, volume in executed_trades:
+    for trade in executed_trades:
+        side, price, volume = trade[:3]
         direction = 1 if str(side).lower() == "buy" else -1
         trade_log.append((int(timestamp), float(price), float(volume), direction))
 
-def run_validation(agent, val_days, env, logger, step, cfg, norm_stats, levels, T, dyn_dim, device):
+
+def _trade_dict(trade):
+    side, price, volume = trade[:3]
+    kind = trade[3] if len(trade) > 3 else None
+    payload = {'side': side, 'price': price, 'volume': volume}
+    if kind is not None:
+        payload['kind'] = kind
+    return payload
+
+
+def _write_ppo_dashboard_event(env, step, ppo_updates_done, batch, ppo_stats):
+    writer = getattr(env, "dashboard_writer", None)
+    if writer is None:
+        return
+    stats = ppo_stats or {}
+    act = batch["act"]
+    with torch.no_grad():
+        a1 = act[:, 0]
+        a2 = act[:, 1]
+        a1_std = a1.std() if a1.numel() > 1 else torch.tensor(0.0, device=a1.device)
+        a2_std = a2.std() if a2.numel() > 1 else torch.tensor(0.0, device=a2.device)
+    write_ppo_event(
+        writer,
+        train_step=int(step),
+        train_episode_id=int(getattr(env, "dashboard_episode_id", 0)),
+        ppo_updates=int(ppo_updates_done),
+        ppo_batch_size=int(batch["lob"].shape[0]),
+        pi_loss=float(stats.get("pi_loss", 0.0)),
+        v_loss=float(stats.get("v_loss", 0.0)),
+        entropy=float(stats.get("entropy", 0.0)),
+        approx_kl=float(stats.get("approx_kl", 0.0)),
+        clip_fraction=float(stats.get("clip_fraction", 0.0)),
+        learning_rate=float(stats.get("learning_rate", 0.0)),
+        a1_mean=float(a1.mean()),
+        a1_std=float(a1_std),
+        a2_mean=float(a2.mean()),
+        a2_std=float(a2_std),
+    )
+
+
+def run_validation(agent, val_days, env, logger, step, cfg, norm_stats, levels, T, dyn_dim, device, max_inv=None):
     """
     Runs validation on validation data with cumulative PNL.
+
+    Uses deterministic policy (Beta mean) for actions, matching evaluation.
     
     Returns:
         dict: Dictionary with validation metrics, including 'val_cumulative_pnl'
     """
     if len(val_days) == 0:
         return None
-    
+
+    if max_inv is None:
+        max_inv = float(cfg.env.max_inventory_units * cfg.env.min_trade_unit)
+    vwap_levels = int(getattr(cfg.env, "vwap_levels", 5))
+
     agent.model.eval()
     val_metrics = {
         'val_pnl': [],
@@ -191,6 +254,10 @@ def run_validation(agent, val_days, env, logger, step, cfg, norm_stats, levels, 
         'val_fill_ratio': [],
         'val_partial_fill_rate': [],
         'val_liquidity_limited_rate': [],
+        'val_quote_cross_rate': [],
+        'val_quote_touch_rate': [],
+        'val_quote_mean_dist_bps': [],
+        'val_avg_spread_bps': [],
     }
     val_prices_all = []  # for plotting
     val_trades_all = []  # for plotting executions
@@ -206,45 +273,47 @@ def run_validation(agent, val_days, env, logger, step, cfg, norm_stats, levels, 
             max_start = n - cfg.env.episode_len_events - 2
             if max_start <= T:
                 continue
-            
-            t0 = np.random.randint(T, max_start)
+
+            valid_mask = d.get("valid_starts")
+            if valid_mask is not None and valid_mask[T : max_start + 1].any():
+                allowed = np.flatnonzero(valid_mask[T : max_start + 1]) + T
+                t0 = int(np.random.choice(allowed))
+            else:
+                t0 = np.random.randint(T, max_start)
             sl_env = slice(t0, t0 + cfg.env.episode_len_events + 1)
-            
-            state = env.reset(
-                d["mid"][sl_env],
-                d["bidp"][sl_env, 0],
-                d["askp"][sl_env, 0],
-                d["trade_price"][sl_env],
-                d["bidv"][sl_env, 0],
-                d["askv"][sl_env, 0],
-            )
+
+            state = env.reset(**env_reset_kwargs(d, sl_env, vwap_levels=vwap_levels))
             inv_cur = float(state["inv"])
             total_trades_ep = 0
-            
+
             episode_len_actual = min(cfg.env.episode_len_events, n - t0 - 1)
             if episode_len_actual <= 0:
                 continue
-            
+
             indices = [t0 + t for t in range(episode_len_actual)]
             lob_tensor_batch, dyn_tensor_batch = build_lob_windows_batch(
                 d, indices, levels, T, norm_stats, device
             )
-            
+
             prices_buf = []
             trades_buf = []
             fill_buf = []
             inv_buf = []
-            
+
             for t in range(episode_len_actual):
                 lob_seq = lob_tensor_batch[t:t+1]
-                time_left = (episode_len_actual - t) / episode_len_actual
-                agent_state = torch.tensor([[inv_cur, time_left]], dtype=torch.float32, device=device)
+                time_left = max(0.0, (episode_len_actual - t) / max(episode_len_actual, 1))
+                inv_norm = float(np.clip(inv_cur / max(max_inv, 1e-8), -1.0, 1.0))
+                agent_state = torch.tensor([[inv_norm, time_left]], dtype=torch.float32, device=device)
                 
                 dyn_vec = None
                 if dyn_tensor_batch is not None:
                     dyn_vec = dyn_tensor_batch[t:t+1]
                 
-                a, _, _ = agent.act(dict(lob_seq=lob_seq, agent_state=agent_state, dyn=dyn_vec))
+                a, _, _ = agent.act(
+                    dict(lob_seq=lob_seq, agent_state=agent_state, dyn=dyn_vec),
+                    deterministic=True,
+                )
                 act_np = np.array(a.squeeze(0).cpu().detach().tolist(), dtype=np.float32)
                 state, r, done, info = env.step(act_np)
                 
@@ -269,8 +338,7 @@ def run_validation(agent, val_days, env, logger, step, cfg, norm_stats, levels, 
                     'mid_price': info.get('mid_price', 0.0),
                     'market_bid': info.get('market_bid', 0.0),
                     'market_ask': info.get('market_ask', 0.0),
-                    'trades': [{'side': side, 'price': price, 'volume': vol}
-                               for side, price, vol in executed_trades]
+                    'trades': [_trade_dict(trade) for trade in executed_trades]
                 })
                 fill_buf.append({
                     'requested_volume': info.get('step_requested_volume', 0.0),
@@ -295,6 +363,10 @@ def run_validation(agent, val_days, env, logger, step, cfg, norm_stats, levels, 
             val_metrics['val_fill_ratio'].append(em.get("fill_ratio", 0.0))
             val_metrics['val_partial_fill_rate'].append(em.get("partial_fill_rate", 0.0))
             val_metrics['val_liquidity_limited_rate'].append(em.get("liquidity_limited_rate", 0.0))
+            val_metrics['val_quote_cross_rate'].append(em.get("quote_cross_rate", 0.0))
+            val_metrics['val_quote_touch_rate'].append(em.get("quote_touch_rate", 0.0))
+            val_metrics['val_quote_mean_dist_bps'].append(em.get("quote_mean_dist_bps", 0.0))
+            val_metrics['val_avg_spread_bps'].append(em.get("avg_spread_bps", 0.0))
             
             # for plot 
             if val_ep == num_val_episodes - 1 and len(prices_buf) > 0:
@@ -313,12 +385,13 @@ def run_validation(agent, val_days, env, logger, step, cfg, norm_stats, levels, 
     
     logger.log_metrics(val_log_dict, step=step)
     
-    if len(val_prices_all) > 0:
-        logger.log_prices_plot(val_prices_all, step=step, prefix="val_")
-    if len(val_trades_all) > 0:
-        logger.log_trades_plot(val_trades_all, step=step, prefix="val_")
-    if len(val_fill_all) > 0:
-        logger.log_fill_plot(val_fill_all, step=step, prefix="val_")
+    if logger.should_log_plots(step):
+        if len(val_prices_all) > 0:
+            logger.log_prices_plot(val_prices_all, step=step, prefix="val_")
+        if len(val_trades_all) > 0:
+            logger.log_trades_plot(val_trades_all, step=step, prefix="val_")
+        if len(val_fill_all) > 0:
+            logger.log_fill_plot(val_fill_all, step=step, prefix="val_")
     
     
     agent.model.train()  
@@ -326,43 +399,44 @@ def run_validation(agent, val_days, env, logger, step, cfg, norm_stats, levels, 
     return val_log_dict
 
 
-def run_episode(agent, day, env, cfg, t0, T, norm_stats, levels, dyn_dim, device):
-    """Runs a single episode from t0."""
+def run_episode(agent, day, env, cfg, t0, T, norm_stats, levels, dyn_dim, device, max_inv=None):
+    """Runs a single evaluation episode from t0"""
     n = len(day["mid"])
     max_start = n - cfg.env.episode_len_events - 2
     if max_start <= T or t0 >= max_start:
         return None
-    
+
+    if max_inv is None:
+        max_inv = float(cfg.env.max_inventory_units * cfg.env.min_trade_unit)
+    vwap_levels = int(getattr(cfg.env, "vwap_levels", 5))
+
     sl_env = slice(t0, t0 + cfg.env.episode_len_events + 1)
-    state = env.reset(
-        day["mid"][sl_env],
-        day["bidp"][sl_env, 0],
-        day["askp"][sl_env, 0],
-        day["trade_price"][sl_env],
-        day["bidv"][sl_env, 0],
-        day["askv"][sl_env, 0],
-    )
+    state = env.reset(**env_reset_kwargs(day, sl_env, vwap_levels=vwap_levels))
     inv_cur = float(state["inv"])
-    
+
     episode_len_actual = min(cfg.env.episode_len_events, n - t0 - 1)
     if episode_len_actual <= 0:
         return None
-    
+
     indices = [t0 + t for t in range(episode_len_actual)]
     lob_tensor_batch, dyn_tensor_batch = build_lob_windows_batch(
         day, indices, levels, T, norm_stats, device
     )
-    
+
     for t in range(episode_len_actual):
         lob_seq = lob_tensor_batch[t:t+1]
-        time_left = (episode_len_actual - t) / episode_len_actual
-        agent_state = torch.tensor([[inv_cur, time_left]], dtype=torch.float32, device=device)
+        time_left = max(0.0, (episode_len_actual - t) / max(episode_len_actual, 1))
+        inv_norm = float(np.clip(inv_cur / max(max_inv, 1e-8), -1.0, 1.0))
+        agent_state = torch.tensor([[inv_norm, time_left]], dtype=torch.float32, device=device)
         
         dyn_vec = None
         if dyn_tensor_batch is not None:
             dyn_vec = dyn_tensor_batch[t:t+1]
         
-        a, _, _ = agent.act(dict(lob_seq=lob_seq, agent_state=agent_state, dyn=dyn_vec))
+        a, _, _ = agent.act(
+            dict(lob_seq=lob_seq, agent_state=agent_state, dyn=dyn_vec),
+            deterministic=True,
+        )
         act_np = np.array(a.squeeze(0).cpu().detach().tolist(), dtype=np.float32)
         state, r, done, info = env.step(act_np)
         
@@ -407,7 +481,8 @@ def run_model_distribution(agent, test_days, env, cfg, norm_stats, levels, T, dy
         print("Model loaded from checkpoint")
     
     agent.model.eval()
-    
+    max_inv = float(cfg.env.max_inventory_units * cfg.env.min_trade_unit)
+
     # determine which days to use
     num_test_days = getattr(cfg.train, 'num_test_days', None)
     if num_test_days is not None and num_test_days > 0:
@@ -446,13 +521,18 @@ def run_model_distribution(agent, test_days, env, cfg, norm_stats, levels, T, dy
             day = np.random.choice(test_days_to_use)
             n = len(day["mid"])
             max_start = n - cfg.env.episode_len_events - 2
-            
+
             if max_start <= T:
                 continue
-            
-            t0 = np.random.randint(T, max_start)
-            
-            pnl = run_episode(agent, day, env, cfg, t0, T, norm_stats, levels, dyn_dim, device)
+
+            valid_mask = day.get("valid_starts")
+            if valid_mask is not None and valid_mask[T : max_start + 1].any():
+                allowed = np.flatnonzero(valid_mask[T : max_start + 1]) + T
+                t0 = int(np.random.choice(allowed))
+            else:
+                t0 = np.random.randint(T, max_start)
+
+            pnl = run_episode(agent, day, env, cfg, t0, T, norm_stats, levels, dyn_dim, device, max_inv=max_inv)
             
             if pnl is not None:
                 pnl_list.append(pnl)
@@ -576,7 +656,9 @@ def main(cfg: DictConfig):
         attach_dyn(train_days, cfg)
         attach_dyn(val_days, cfg)
         attach_dyn(test_days, cfg)
-    
+        dyn_norm_stats = fit_dyn_norm(train_days)
+        apply_dyn_norm(train_days + val_days + test_days, dyn_norm_stats)
+
     print(f"\nData loaded:")
     print(f"   TRAIN: {len(train_days)} days")
     print(f"   VAL:   {len(val_days)} days")
@@ -592,6 +674,7 @@ def main(cfg: DictConfig):
                 d["best_bid"],
                 d["best_ask"],
                 trade_price=d["trade_price"],
+                trade_size=d["trade_size"],
                 max_rel_dev=getattr(cfg.data, "max_rel_dev", 0.30),
                 context=ctx,
             )
@@ -611,20 +694,10 @@ def main(cfg: DictConfig):
     else:
         print("Training mode active")
 
-    # fit normalization only on train
-    X_samp = []
-    for d in train_days:
-        L = cfg.data.levels
-        T = cfg.data.window_T
-
-        n = len(d["mid"])
-        if n>T+1:
-            sl   = slice(0,T)
-            lob  = np.concatenate([d["askp"][sl,:L], d["askv"][sl,:L], d["bidp"][sl,:L], d["bidv"][sl,:L]], axis=1)
-            lobp = np.diff(np.log(np.clip(lob[:,:L]+1e-9,1e-9,None)), axis=0, prepend=lob[:1,:L])
-            lobv = np.clip(lob[:,L:], -1e9, 1e9)
-            X_samp.append(np.concatenate([lobp, lobv], 1))
-    m,s = fit_znorm(np.concatenate(X_samp,0)) if X_samp else (None,None)
+    # fit LOB z-norm on train only (evenly spaced windows per day, not just market open)
+    m, s = fit_lob_znorm_stats(
+        train_days, cfg.data.levels, cfg.data.window_T,
+    )
     
     # check validity of normalization statistics
     if m is not None and (np.isnan(m).any() or np.isinf(m).any()):
@@ -650,36 +723,81 @@ def main(cfg: DictConfig):
     T = cfg.data.window_T
     dyn_dim = 0 if (len(train_days)==0 or train_days[0].get("dyn") is None) else train_days[0]["dyn"].shape[1]
     
-    val_frequency = getattr(cfg.train, 'eval_every', 20)  
+    val_frequency = getattr(cfg.train, 'eval_every', 20)
     train_cumulative_pnl = 0.0
-    val_cumulative_pnl_total = 0.0  
-    
-    # early stopping to control overfitting
-    best_val_cumulative_pnl = float('-inf')
-    best_val_mean_pnl = float('-inf')  
+    val_cumulative_pnl_total = 0.0
+
+    max_inv = float(cfg.env.max_inventory_units * cfg.env.min_trade_unit)
+    vwap_levels = int(getattr(cfg.env, "vwap_levels", 5))
+
+    #accumulate multi-episode rollouts (~steps_per_update) for PPO; GAE stays per-episode
+    rollout_target_steps = int(getattr(cfg.agent, "steps_per_update", 4096))
+    if rollout_target_steps <= 0:
+        rollout_target_steps = 1
+    acc_buffers = {
+        "lob": [], "agent": [], "dyn": [],
+        "act": [], "logp_old": [], "adv": [], "ret": [],
+    }
+    acc_step_count = 0
+    ppo_updates_done = 0
+
+    # early stopping uses an EMA over per-eval mean val PnL
+    best_val_mean_pnl = float('-inf')
+    val_mean_pnl_ema = None
+    val_ema_alpha = float(getattr(cfg.train, 'val_ema_alpha', 0.5))
     patience = getattr(cfg.train, 'early_stopping_patience', 5)
     patience_counter = 0
     best_checkpoint_path = None
     all_train_trades = []
+    validation_count = 0
+
+
+    sample_mode = str(getattr(cfg.train, "sample_mode", "random")).lower()
+    sequential_chunks = []
+    for di, d in enumerate(train_days):
+        nd = len(d["mid"])
+        max_start_d = nd - cfg.env.episode_len_events - 2
+        if max_start_d <= T:
+            continue
+        valid_mask_d = d.get("valid_starts")
+        for t0_seq in range(T, max_start_d, cfg.env.episode_len_events):
+            if valid_mask_d is not None and not bool(valid_mask_d[t0_seq]):
+                continue
+            sequential_chunks.append((di, t0_seq))
+    if sample_mode == "sequential" and not sequential_chunks:
+        print(
+            "WARNING: sample_mode=sequential requested but no chunks of "
+            "episode_len_events fit in the training data; falling back to random."
+        )
+        sample_mode = "random"
+    if sample_mode == "sequential":
+        print(
+            f"sample_mode=sequential: {len(sequential_chunks)} chunks across "
+            f"{len(train_days)} day(s); cfg.train.max_updates={cfg.train.max_updates} "
+            f"will wrap as needed."
+        )
 
     for upd in range(cfg.train.max_updates):
-        d = np.random.choice(train_days)
-        n = len(d["mid"])
-        max_start = n - cfg.env.episode_len_events - 2
-        if max_start <= T:
-            continue
-
-        t0 = np.random.randint(T, max_start)
+        if sample_mode == "sequential":
+            di, t0 = sequential_chunks[upd % len(sequential_chunks)]
+            d = train_days[di]
+            n = len(d["mid"])
+            max_start = n - cfg.env.episode_len_events - 2
+        else:
+            d = np.random.choice(train_days)
+            n = len(d["mid"])
+            max_start = n - cfg.env.episode_len_events - 2
+            if max_start <= T:
+                continue
+            valid_mask = d.get("valid_starts")
+            if valid_mask is not None and valid_mask[T : max_start + 1].any():
+                allowed = np.flatnonzero(valid_mask[T : max_start + 1]) + T
+                t0 = int(np.random.choice(allowed))
+            else:
+                t0 = np.random.randint(T, max_start)
         sl_env = slice(t0, t0 + cfg.env.episode_len_events + 1)
 
-        state = env.reset(
-            d["mid"][sl_env],
-            d["bidp"][sl_env, 0],
-            d["askp"][sl_env, 0],
-            d["trade_price"][sl_env],
-            d["bidv"][sl_env, 0],
-            d["askv"][sl_env, 0],
-        )
+        state = env.reset(**env_reset_kwargs(d, sl_env, vwap_levels=vwap_levels))
         inv_cur = float(state["inv"])
         total_trades_ep = 0
 
@@ -687,12 +805,13 @@ def main(cfg: DictConfig):
         agent_buf = []
         dyn_buf = []
         act_buf = []
+        logp_buf = []
         rew_buf = []
         val_buf = []
         done_buf = []
         inv_buf = []
         prices_buf = []
-        trades_buf = []  
+        trades_buf = []
         fill_buf = []
 
         episode_len_actual = min(cfg.env.episode_len_events, n - t0 - 1)
@@ -761,18 +880,17 @@ def main(cfg: DictConfig):
             debug_log = []  
 
             for t in range(episode_len_actual):
-                lob_seq = lob_tensor_batch[t:t+1]  # [1, T, F] - already on GPU
-                
-                time_left = (episode_len_actual - t) / episode_len_actual
-                agent_state = torch.tensor([[inv_cur, time_left]], dtype=torch.float32, device=device)
-                
-                # dynamic features
+                lob_seq = lob_tensor_batch[t:t+1]  # [1, T, F]
+
+                time_left = max(0.0, (episode_len_actual - t) / max(episode_len_actual, 1))
+                inv_norm = float(np.clip(inv_cur / max(max_inv, 1e-8), -1.0, 1.0))
+                agent_state = torch.tensor([[inv_norm, time_left]], dtype=torch.float32, device=device)
+
                 dyn_vec = None
                 if dyn_tensor_batch is not None:
-                    dyn_vec = dyn_tensor_batch[t:t+1]  # [1, dyn_dim]
+                    dyn_vec = dyn_tensor_batch[t:t+1]
 
-                with torch.no_grad():
-                    a, _, v = agent.act(dict(lob_seq=lob_seq, agent_state=agent_state, dyn=dyn_vec))
+                a, logp_t, v = agent.act(dict(lob_seq=lob_seq, agent_state=agent_state, dyn=dyn_vec))
 
                 act_np = np.array(a.squeeze(0).cpu().detach().tolist(), dtype=np.float32)
                 state, r, done, info = env.step(act_np)
@@ -802,8 +920,7 @@ def main(cfg: DictConfig):
                         'mid_price': info.get('mid_price', 0.0),
                         'market_bid': info.get('market_bid', 0.0),
                         'market_ask': info.get('market_ask', 0.0),
-                        'trades': [{'side': side, 'price': price, 'volume': vol} 
-                                  for side, price, vol in executed_trades]
+                        'trades': [_trade_dict(trade) for trade in executed_trades]
                     })
                 else:
                     trades_buf.append({
@@ -828,40 +945,68 @@ def main(cfg: DictConfig):
                 else:
                     dyn_buf.append(dyn_vec.squeeze(0))  # [dyn_dim]
 
-                act_buf.append(a.squeeze(0))  # [2]
+                act_buf.append(a.squeeze(0))
+                logp_buf.append(logp_t.squeeze(0))
                 rew_buf.append(torch.tensor(r, dtype=torch.float32, device=device))
-                val_buf.append(v.squeeze(0))  # scalar
+                val_buf.append(v.squeeze(0))
                 done_buf.append(done)
-                
+
                 if done:
                     break
 
             if len(rew_buf) == 0:
                 continue
 
-            lob_tensor = torch.stack(lob_buf, dim=0)        # [N, T, F]
-            agent_tensor = torch.stack(agent_buf, dim=0)    # [N, 2]
-            dyn_tensor = torch.stack(dyn_buf, dim=0)        # [N, dyn_dim or 0]
-            act_tensor = torch.stack(act_buf, dim=0)        # [N, 2]
-            rew_tensor = torch.stack(rew_buf, dim=0)        # [N]
-            val_tensor = torch.stack(val_buf, dim=0)        # [N]
+            lob_tensor = torch.stack(lob_buf, dim=0)
+            agent_tensor = torch.stack(agent_buf, dim=0)
+            dyn_tensor = torch.stack(dyn_buf, dim=0)
+            act_tensor = torch.stack(act_buf, dim=0)
+            logp_old_tensor = torch.stack(logp_buf, dim=0).detach()
+            rew_tensor = torch.stack(rew_buf, dim=0)
+            reward_scale = float(getattr(cfg.env, "reward_scale", 1.0))
+            if reward_scale != 1.0:
+                rew_tensor = rew_tensor * reward_scale
+            val_tensor = torch.stack(val_buf, dim=0)
             done_tensor = torch.tensor(done_buf, dtype=torch.bool, device=device)
 
             if done_tensor[-1]:
                 next_v = torch.tensor(0.0, device=device)
             else:
-                next_v = val_tensor[-1]
+                # bootstrap V(s_T) with one extra forward pass on the next state
+                next_idx = t0 + len(rew_buf)
+                if next_idx < n:
+                    next_lob, next_dyn = build_lob_windows_batch(d, [next_idx], levels, T, norm_stats, device)
+                    next_inv_norm = float(np.clip(inv_cur / max(max_inv, 1e-8), -1.0, 1.0))
+                    next_time_left = max(0.0, (episode_len_actual - len(rew_buf)) / max(episode_len_actual, 1))
+                    next_agent_state = torch.tensor([[next_inv_norm, next_time_left]], dtype=torch.float32, device=device)
+                    _, _, next_v_t = agent.act(dict(lob_seq=next_lob, agent_state=next_agent_state, dyn=next_dyn))
+                    next_v = next_v_t.squeeze(0).detach()
+                else:
+                    next_v = torch.tensor(0.0, device=device)
 
             adv_tensor, ret_tensor = agent.compute_gae(rew_tensor, val_tensor, done_tensor, next_v)
 
-            batch = {
-                "lob": lob_tensor,
-                "agent": agent_tensor,
-                "dyn": dyn_tensor,
-                "act": act_tensor,
-                "adv": adv_tensor,
-                "ret": ret_tensor,
-            }
+            logger.log_metrics(
+                {
+                    "reward_mean": rew_tensor.mean().item(),
+                    "reward_std": rew_tensor.std().item() if len(rew_tensor) > 1 else 0.0,
+                    "reward_min": rew_tensor.min().item(),
+                    "reward_max": rew_tensor.max().item(),
+                    "return_mean": ret_tensor.mean().item(),
+                    "adv_std": adv_tensor.std().item() if len(adv_tensor) > 1 else 0.0,
+                    "rollout_steps": float(len(rew_tensor)),
+                },
+                step=step,
+            )
+
+            acc_buffers["lob"].append(lob_tensor.detach())
+            acc_buffers["agent"].append(agent_tensor.detach())
+            acc_buffers["dyn"].append(dyn_tensor.detach())
+            acc_buffers["act"].append(act_tensor.detach())
+            acc_buffers["logp_old"].append(logp_old_tensor.detach())
+            acc_buffers["adv"].append(adv_tensor.detach())
+            acc_buffers["ret"].append(ret_tensor.detach())
+            acc_step_count += int(lob_tensor.shape[0])
 
             inv_tensor = torch.tensor(inv_buf, device=device)
             inv_mean = inv_tensor.mean()
@@ -891,7 +1036,35 @@ def main(cfg: DictConfig):
                 
                 logger.log_metrics(metrics_dict, step=step)
 
-            agent.update(batch, cfg.agent.epochs, cfg.agent.minibatch_size)
+            #flush accumulator and run one PPO update when >= steps_per_update transitions
+            if acc_step_count >= rollout_target_steps:
+                batch = {
+                    "lob": torch.cat(acc_buffers["lob"], dim=0),
+                    "agent": torch.cat(acc_buffers["agent"], dim=0),
+                    "dyn": torch.cat(acc_buffers["dyn"], dim=0),
+                    "act": torch.cat(acc_buffers["act"], dim=0),
+                    "logp_old": torch.cat(acc_buffers["logp_old"], dim=0),
+                    "adv": torch.cat(acc_buffers["adv"], dim=0),
+                    "ret": torch.cat(acc_buffers["ret"], dim=0),
+                }
+                ppo_stats = agent.update(batch, cfg.agent.epochs, cfg.agent.minibatch_size)
+                ppo_updates_done += 1
+                ppo_log = {
+                    "ppo_updates": ppo_updates_done,
+                    "ppo_batch_size": int(batch["lob"].shape[0]),
+                }
+                if ppo_stats:
+                    ppo_log.update(ppo_stats)
+                logger.log_metrics(ppo_log, step=step)
+                _write_ppo_dashboard_event(env, step, ppo_updates_done, batch, ppo_stats)
+                if not ppo_stats:
+                    print(
+                        f"WARNING: PPO update #{ppo_updates_done} produced no stats "
+                        f"(batch={int(batch['lob'].shape[0])}); dashboard logged batch actions only"
+                    )
+                for k in acc_buffers:
+                    acc_buffers[k] = []
+                acc_step_count = 0
 
         em = env.episode_metrics()
         n_trades = em["gross_vol"] / env.min_unit
@@ -900,8 +1073,8 @@ def main(cfg: DictConfig):
         
         logger.log_metrics(
             dict(
-                pnl=pnl,  
-                cumulative_pnl=train_cumulative_pnl,  
+                pnl=pnl,
+                cumulative_pnl=train_cumulative_pnl,
                 nd_pnl=nd_pnl(pnl, em["avg_spread"]),
                 pnlmap=pnlmap(pnl, em["mean_abs_pos"]),
                 pr=profit_ratio(pnl, em["gross_vol"]),
@@ -909,81 +1082,86 @@ def main(cfg: DictConfig):
                 fill_ratio=em.get("fill_ratio", 0.0),
                 partial_fill_rate=em.get("partial_fill_rate", 0.0),
                 liquidity_limited_rate=em.get("liquidity_limited_rate", 0.0),
+
+                #quote diagnostics: cross_rate (inside book) vs mean_dist_bps (too far to fill)
+                quote_cross_rate=em.get("quote_cross_rate", 0.0),
+                quote_touch_rate=em.get("quote_touch_rate", 0.0),
+                quote_mean_dist_bps=em.get("quote_mean_dist_bps", 0.0),
+                avg_spread_bps=em.get("avg_spread_bps", 0.0),
             ),
             step=step,
         )
         
-        if len(prices_buf) > 0:
-            logger.log_prices_plot(prices_buf, step=step, prefix="train_")
-        
-        if len(trades_buf) > 0:
-            logger.log_trades_plot(trades_buf, step=step, prefix="train_")
-        if len(fill_buf) > 0:
-            logger.log_fill_plot(fill_buf, step=step, prefix="train_")
+        if logger.should_log_plots(step):
+            if len(prices_buf) > 0:
+                logger.log_prices_plot(prices_buf, step=step, prefix="train_")
+            
+            if len(trades_buf) > 0:
+                logger.log_trades_plot(trades_buf, step=step, prefix="train_")
+            if len(fill_buf) > 0:
+                logger.log_fill_plot(fill_buf, step=step, prefix="train_")
         
         # run validation periodically ------------------------------------
         if step % val_frequency == 0 and step > 0:
-            val_metrics = run_validation(agent, val_days, env, logger, step, cfg, norm_stats, levels, T, dyn_dim, device)
-            
+            val_metrics = run_validation(agent, val_days, env, logger, step, cfg, norm_stats, levels, T, dyn_dim, device, max_inv=max_inv)
+
             if val_metrics is not None:
                 mean_val_pnl = val_metrics.get('val_pnl', 0.0)
-                
                 val_pnl_list = val_metrics.get('val_pnl_list', [])
-                
-                if val_pnl_list:
-                    
-                    sum_val_pnl = sum(val_pnl_list)
-                    val_cumulative_pnl_total += sum_val_pnl
+                val_cumulative_pnl_total += sum(val_pnl_list) if val_pnl_list else mean_val_pnl * min(10, len(val_days))
+
+                if val_mean_pnl_ema is None:
+                    val_mean_pnl_ema = mean_val_pnl
                 else:
-                    num_val_episodes_actual = min(10, len(val_days))
-                    val_cumulative_pnl_total += mean_val_pnl * num_val_episodes_actual
-                
+                    val_mean_pnl_ema = val_ema_alpha * mean_val_pnl + (1.0 - val_ema_alpha) * val_mean_pnl_ema
+
                 val_metrics['val_cumulative_pnl'] = val_cumulative_pnl_total
-                val_metrics['val_mean_pnl'] = mean_val_pnl  
-                
+                val_metrics['val_mean_pnl'] = mean_val_pnl
+                val_metrics['val_mean_pnl_ema'] = val_mean_pnl_ema
+
                 logger.log_metrics({
                     'val_cumulative_pnl': val_cumulative_pnl_total,
                     'val_mean_pnl': mean_val_pnl,
+                    'val_mean_pnl_ema': val_mean_pnl_ema,
                     'val_episodes_count': len(val_pnl_list) if val_pnl_list else 0,
                 }, step=step)
-                
-                current_val_pnl = val_cumulative_pnl_total
-                current_mean_pnl = mean_val_pnl
-                
-                # early stopping: check improvement
-                if current_val_pnl > best_val_cumulative_pnl:
-                    best_val_cumulative_pnl = current_val_pnl
-                    best_val_mean_pnl = current_mean_pnl
+
+                is_new_best = val_mean_pnl_ema > best_val_mean_pnl
+                write_validation_event(
+                    env.dashboard_writer,
+                    val_idx=validation_count,
+                    train_step=step,
+                    train_episode_id=env.dashboard_episode_id,
+                    val_mean_pnl=mean_val_pnl,
+                    val_mean_pnl_ema=val_mean_pnl_ema,
+                    val_cumulative_pnl=val_cumulative_pnl_total,
+                    val_episodes_count=len(val_pnl_list) if val_pnl_list else 0,
+                    is_new_best=is_new_best,
+                )
+                validation_count += 1
+
+                if is_new_best:
+                    best_val_mean_pnl = val_mean_pnl_ema
                     patience_counter = 0
-                    
-                    # save best checkpoint
+
                     checkpoint_dir = os.path.join(os.getcwd(), "checkpoints")
                     os.makedirs(checkpoint_dir, exist_ok=True)
                     best_checkpoint_path = os.path.join(checkpoint_dir, "checkpoint_best.pth")
-                    checkpoint_data = {
+                    torch.save({
                         'step': step,
-                        'val_cumulative_pnl': current_val_pnl,
-                        'val_mean_pnl': current_mean_pnl,
+                        'val_mean_pnl': mean_val_pnl,
+                        'val_mean_pnl_ema': val_mean_pnl_ema,
                         'model_state_dict': model.state_dict(),
                         'agent_state_dict': agent.model.state_dict(),
-                    }
-                    torch.save(checkpoint_data, best_checkpoint_path)
-                    print(f"New best checkpoint! Val cumulative PNL: {current_val_pnl:.6f} (mean: {current_mean_pnl:.6f})")
-                    print(f"   Saved to: {best_checkpoint_path}")
-                    
+                    }, best_checkpoint_path)
+                    print(f"New best checkpoint! val_mean_pnl_ema={val_mean_pnl_ema:.6f} (mean={mean_val_pnl:.6f})")
                     if logger.exp:
                         logger.exp.log_model("best_model", best_checkpoint_path, overwrite=True)
                 else:
                     patience_counter += 1
-                    print(f"WARNING: Val cumulative PNL did not improve ({current_val_pnl:.6f} <= {best_val_cumulative_pnl:.6f})")
-                    print(f"   Mean PNL: {current_mean_pnl:.6f} (best mean: {best_val_mean_pnl:.6f})")
-                    print(f"   Patience: {patience_counter}/{patience}")
-                    
+                    print(f"WARNING: val_mean_pnl_ema did not improve ({val_mean_pnl_ema:.6f} <= {best_val_mean_pnl:.6f}); patience {patience_counter}/{patience}")
                     if patience_counter >= patience:
-                        print(f"\nEARLY STOPPING: Patience exhausted ({patience_counter}/{patience})")
-                        print(f"   Best Val cumulative PNL: {best_val_cumulative_pnl:.6f}")
-                        print(f"   Best Val mean PNL: {best_val_mean_pnl:.6f}")
-                        print(f"   Stopping training at step {step}")
+                        print(f"\nEARLY STOPPING at step {step} (best val_mean_pnl_ema={best_val_mean_pnl:.6f})")
                         break
             
             # save intermediate checkpoint
@@ -998,7 +1176,33 @@ def main(cfg: DictConfig):
             torch.save(checkpoint_data, checkpoint_path)
         
         step += 1
-    
+
+    # final flush: run one last PPO update on whatever rollouts are still
+    # queued in the accumulator 
+    if not use_simple_policy and acc_step_count > 0:
+        batch = {
+            "lob": torch.cat(acc_buffers["lob"], dim=0),
+            "agent": torch.cat(acc_buffers["agent"], dim=0),
+            "dyn": torch.cat(acc_buffers["dyn"], dim=0),
+            "act": torch.cat(acc_buffers["act"], dim=0),
+            "logp_old": torch.cat(acc_buffers["logp_old"], dim=0),
+            "adv": torch.cat(acc_buffers["adv"], dim=0),
+            "ret": torch.cat(acc_buffers["ret"], dim=0),
+        }
+        ppo_stats = agent.update(batch, cfg.agent.epochs, cfg.agent.minibatch_size)
+        ppo_updates_done += 1
+        ppo_log = {
+            "ppo_updates": ppo_updates_done,
+            "ppo_batch_size": int(batch["lob"].shape[0]),
+        }
+        if ppo_stats:
+            ppo_log.update(ppo_stats)
+        logger.log_metrics(ppo_log, step=max(step - 1, 0))
+        _write_ppo_dashboard_event(env, max(step - 1, 0), ppo_updates_done, batch, ppo_stats)
+        for k in acc_buffers:
+            acc_buffers[k] = []
+        acc_step_count = 0
+
     # save final checkpoint
     checkpoint_dir = os.path.join(os.getcwd(), "checkpoints")
     os.makedirs(checkpoint_dir, exist_ok=True)

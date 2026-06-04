@@ -1,13 +1,62 @@
 seed: 42
 device: cuda  
-max_updates: 1000
+max_updates: 3000
 eval_every: 20  
-early_stopping_patience: 10     # N of validations without improvement for early stopping 
+early_stopping_patience: 50     
 save_dir: ./runs
 
-baseline_runs: 200              # used in random mode for run_baselines
+baseline_runs: 200                            # used in random mode for run_baselines
 baseline_mode: sequential_full_test           # random | sequential_full_test
+sample_mode: random                           # random / sequential 
 
-# for debugging/comparison:
+
+# for debugging/comparison: =============================================
 debug_simple_policy: false    
-simple_policy_action: [0.2, 0.2]  # [bias_offset, spread_offset] - fixed action values
+simple_policy_action: [0.2, 0.2]  
+
+
+# Si futures baseline grids =============================================
+baseline:
+  strategies:
+    simple_fixed:
+      label: "Simple Fixed"
+      params:
+        bias_offset: [0.0, 0.05]
+        spread_offset: [0.02, 0.05]
+    simple_random:
+      label: "Simple Fixed + Random Quote"
+      params:
+        bias_offset: [0.05]
+        spread_offset: [0.05]
+        random_scale: [0.03]
+    stoikov:
+      label: "Stoikov"
+      params:
+        inv_sensitivity: [0.25]
+        base_spread: [0.06]
+    avellaneda_stoikov:
+      label: "Avellaneda-Stoikov"
+      params:
+        gamma: [0.35]
+        kappa: [0.5]
+        sigma: [0.01]
+  # histogram generation in run_baselines.py
+  cli_sets:
+    - id: simple_fixed
+      bias_offset: 0.05
+      spread_offset: 0.05
+    - id: simple_fixed
+      bias_offset: 0.0
+      spread_offset: 0.02
+    - id: stoikov
+      inv_sensitivity: 0.25
+      base_spread: 0.06
+    - id: avellaneda_stoikov
+      gamma: 0.35
+      kappa: 0.5
+      sigma: 0.01
+    - id: simple_random
+      bias_offset: 0.05
+      spread_offset: 0.05
+      random_scale: 0.03
+

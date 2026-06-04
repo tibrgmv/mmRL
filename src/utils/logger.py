@@ -66,6 +66,9 @@ class Logger:
             self.live = Live(console=self.console, refresh_per_second=1, screen=False)
             self.live.start()
 
+        self.plot_every = int(getattr(comet_cfg, "plot_every", 0) or 0)
+        self.max_plot_points = int(getattr(comet_cfg, "max_plot_points", 500) or 500)
+
     def _init_comet(self, comet_cfg: Any) -> None:
         try:
             from comet_ml import Experiment  # type: ignore
@@ -90,6 +93,18 @@ class Logger:
         except Exception as exc:
             print(f"WARNING: Failed to initialize Comet logger: {exc}")
             self.exp = None
+
+    def should_log_plots(self, step: int) -> bool:
+        if self.plot_every <= 0:
+            return False
+        return int(step) % self.plot_every == 0
+
+    def _downsample_plot_buf(self, buf: List[Any]) -> List[Any]:
+        max_pts = max(1, self.max_plot_points)
+        if len(buf) <= max_pts:
+            return buf
+        idx = np.linspace(0, len(buf) - 1, max_pts, dtype=int)
+        return [buf[i] for i in idx]
 
     def log_metrics(self, metrics: Dict[str, Any], step: int) -> None:
         cleaned: Dict[str, float] = {}
@@ -127,6 +142,7 @@ class Logger:
     def log_prices_plot(self, prices_buf: List[Dict[str, Any]], step: int, prefix: str = "") -> None:
         if not prices_buf:
             return
+        prices_buf = self._downsample_plot_buf(prices_buf)
 
         mid = np.array([_safe_num(p.get("mid_price")) for p in prices_buf], dtype=float)
         market_bid = np.array([_safe_num(p.get("market_bid")) for p in prices_buf], dtype=float)
@@ -166,6 +182,7 @@ class Logger:
     def log_trades_plot(self, trades_buf: List[Dict[str, Any]], step: int, prefix: str = "") -> None:
         if not trades_buf:
             return
+        trades_buf = self._downsample_plot_buf(trades_buf)
 
         x = np.arange(len(trades_buf))
         mid = np.array([_safe_num(p.get("mid_price")) for p in trades_buf], dtype=float)
@@ -216,6 +233,7 @@ class Logger:
     def log_fill_plot(self, fill_buf: List[Dict[str, Any]], step: int, prefix: str = "") -> None:
         if not fill_buf:
             return
+        fill_buf = self._downsample_plot_buf(fill_buf)
 
         x = np.arange(len(fill_buf))
         requested = np.array([max(0.0, _safe_num(p.get("requested_volume"))) for p in fill_buf], dtype=float)

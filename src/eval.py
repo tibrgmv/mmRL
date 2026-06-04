@@ -14,12 +14,20 @@ from utils.logger import Logger
 from utils.metrics import nd_pnl, pnlmap, profit_ratio
 from data.parser_csv import parse_split
 from utils.dyn_features import stack_dynamic
-from utils.normalization import fit_znorm, apply_znorm, maxnorm
+from utils.normalization import fit_lob_znorm_stats
 from data.dataset import make_loader
 from env.mm_env import MMEnv
 from model.attn_lob import AttnLOB
 from agent.ppo import PPO
-from train import build_lob_windows_batch, build_agent_state, attach_dyn, get_device
+from train import (
+    build_lob_windows_batch,
+    build_agent_state,
+    attach_dyn,
+    apply_dyn_norm,
+    fit_dyn_norm,
+    env_reset_kwargs,
+    get_device,
+)
 
 def run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim, device, checkpoint_path=None):
     """
@@ -38,7 +46,7 @@ def run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim,
         device:          Device (CPU/GPU)
         checkpoint_path: Path to checkpoint (optional, if model is already loaded)
     """
-    # if checkpoint path is provided, load model
+
     if checkpoint_path and os.path.exists(checkpoint_path):
         print(f"Loading model from checkpoint: {checkpoint_path}")
         checkpoint = torch.load(checkpoint_path, map_location=device)
@@ -53,8 +61,10 @@ def run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim,
         print("Model loaded from checkpoint")
     
     agent.model.eval()
-    
-    # use all available test days (or limit to 7 if too many)
+    max_inv = float(cfg.env.max_inventory_units * cfg.env.min_trade_unit)
+    vwap_levels = int(getattr(cfg.env, "vwap_levels", 5))
+
+    # use all available test days
     num_test_days = min(len(test_days), 7)
     test_days = test_days[:num_test_days]
     
@@ -105,18 +115,20 @@ def run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim,
             episodes_run = 0
             episodes_skipped = 0
             
+            valid_mask = d.get("valid_starts")
+            if valid_mask is not None and valid_mask[T : max_start + 1].any():
+                allowed_starts = np.flatnonzero(valid_mask[T : max_start + 1]) + T
+            else:
+                allowed_starts = None
+
             for ep in range(num_episodes_per_day):
-                t0 = np.random.randint(T, max_start)
+                if allowed_starts is not None and len(allowed_starts) > 0:
+                    t0 = int(np.random.choice(allowed_starts))
+                else:
+                    t0 = np.random.randint(T, max_start)
                 sl_env = slice(t0, t0 + cfg.env.episode_len_events + 1)
-                
-                state = env.reset(
-                    d["mid"][sl_env],
-                    d["bidp"][sl_env, 0],
-                    d["askp"][sl_env, 0],
-                    d["trade_price"][sl_env],
-                    d["bidv"][sl_env, 0],
-                    d["askv"][sl_env, 0],
-                )
+
+                state = env.reset(**env_reset_kwargs(d, sl_env, vwap_levels=vwap_levels))
                 inv_cur = float(state["inv"])
                 
                 episode_len_actual = min(cfg.env.episode_len_events, n - t0 - 1)
@@ -136,14 +148,19 @@ def run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim,
                 
                 for t in range(episode_len_actual):
                     lob_seq = lob_tensor_batch[t:t+1]
-                    time_left = (episode_len_actual - t) / episode_len_actual
-                    agent_state = torch.tensor([[inv_cur, time_left]], dtype=torch.float32, device=device)
+                    time_left = max(0.0, (episode_len_actual - t) / max(episode_len_actual, 1))
+                    inv_norm = float(np.clip(inv_cur / max(max_inv, 1e-8), -1.0, 1.0))
+                    agent_state = torch.tensor([[inv_norm, time_left]], dtype=torch.float32, device=device)
                     
                     dyn_vec = None
                     if dyn_tensor_batch is not None:
                         dyn_vec = dyn_tensor_batch[t:t+1]
-                    
-                    a, _, _ = agent.act(dict(lob_seq=lob_seq, agent_state=agent_state, dyn=dyn_vec))
+
+                    # evaluation: Beta mean (deterministic), not sampled actions
+                    a, _, _ = agent.act(
+                        dict(lob_seq=lob_seq, agent_state=agent_state, dyn=dyn_vec),
+                        deterministic=True,
+                    )
                     act_np = np.array(a.squeeze(0).cpu().detach().tolist(), dtype=np.float32)
                     state, r, done, info = env.step(act_np)
                     
@@ -166,8 +183,15 @@ def run_test(agent, test_days, env, logger, cfg, norm_stats, levels, T, dyn_dim,
                             'mid_price': info.get('mid_price', 0.0),
                             'market_bid': info.get('market_bid', 0.0),
                             'market_ask': info.get('market_ask', 0.0),
-                            'trades': [{'side': side, 'price': price, 'volume': vol}
-                                       for side, price, vol in executed_trades]
+                            'trades': [
+                                {
+                                    'side': trade[0],
+                                    'price': trade[1],
+                                    'volume': trade[2],
+                                    **({'kind': trade[3]} if len(trade) > 3 else {}),
+                                }
+                                for trade in executed_trades
+                            ]
                         })
                         fill_buf.append({
                             'requested_volume': info.get('step_requested_volume', 0.0),
@@ -253,26 +277,15 @@ def main(cfg: DictConfig):
     if cfg.data.features.use_dynamic:
         attach_dyn(train_days, cfg)
         attach_dyn(test_days, cfg)
-    
+        dyn_norm_stats = fit_dyn_norm(train_days)
+        apply_dyn_norm(train_days + test_days, dyn_norm_stats)
+
     print(f"\nData loaded:")
     print(f"   TRAIN (for normalization): {len(train_days)} days")
     print(f"   TEST: {len(test_days)} days")
     print("="*60 + "\n")
     
-    # fit normalization on train data
-    X_samp = []
-    for d in train_days:
-        L = cfg.data.levels
-        T = cfg.data.window_T
-        n = len(d["mid"])
-        if n > T + 1:
-            sl = slice(0, T)
-            lob = np.concatenate([d["askp"][sl, :L], d["askv"][sl, :L], d["bidp"][sl, :L], d["bidv"][sl, :L]], axis=1)
-            lobp = np.diff(np.log(np.clip(lob[:, :L] + 1e-9, 1e-9, None)), axis=0, prepend=lob[:1, :L])
-            lobv = np.clip(lob[:, L:], -1e9, 1e9)
-            X_samp.append(np.concatenate([lobp, lobv], 1))
-    
-    m, s = fit_znorm(np.concatenate(X_samp, 0)) if X_samp else (None, None)
+    m, s = fit_lob_znorm_stats(train_days, cfg.data.levels, cfg.data.window_T)
     
     # check validity of normalization statistics
     if m is not None and (np.isnan(m).any() or np.isinf(m).any()):

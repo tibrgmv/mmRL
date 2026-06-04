@@ -1,0 +1,1843 @@
+\documentclass[12pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T2A]{fontenc}
+\usepackage[main=english,russian]{babel}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{multirow}
+\usepackage{cite}
+\usepackage{url}
+\usepackage{geometry}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{listings}
+\usepackage{makecell}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{subcaption}
+
+\newcommand{\hp}[1]{\text{\textcolor{hpcolor}{\texttt{\textbf{#1}}}}}
+\newcommand{\inprogress}{\textcolor{red}{\textit{(in progress)}}}
+\newcommand{\tabletext}[1]{{\fontsize{10pt}{12pt}\selectfont #1}}
+
+% Small table column headers
+\newcommand{\tablehead}[1]{{\fontsize{10pt}{11pt}\selectfont\bfseries #1}}
+
+\newcommand{\tighttable}{\setlength{\tabcolsep}{6pt}\renewcommand{\arraystretch}{1.05}}
+\geometry{margin=1in}
+
+\newcolumntype{C}[1]{>{\centering\arraybackslash}m{#1}}
+\newcolumntype{M}[1]{>{\raggedright\arraybackslash}m{#1}}
+
+\definecolor{codebg}{RGB}{248,248,248}
+\definecolor{hpcolor}{RGB}{0,102,204}
+
+\setlist[itemize]{leftmargin=*,noitemsep,topsep=2pt}
+\setlist[enumerate]{leftmargin=*,noitemsep,topsep=2pt}
+\setlist[description]{leftmargin=!,labelwidth=0pt,itemsep=2pt,topsep=2pt}
+
+
+\DeclareCaptionFont{tinytable}{\fontsize{10pt}{12pt}\selectfont}
+
+\captionsetup[figure]{
+    font=footnotesize,
+    skip=3pt
+}
+\captionsetup[table]{
+    font=tinytable,
+    textfont=it,
+    skip=2pt,
+    justification=centering,
+    singlelinecheck=true
+}
+\captionsetup[lstlisting]{
+    font=footnotesize,
+    textfont=it,
+    skip=3pt,
+    singlelinecheck=true
+}
+
+% Code listing style
+\lstset{
+    language=Python,
+    basicstyle=\ttfamily\fontsize{9}{9}\selectfont,
+    keywordstyle=\color{blue}\bfseries,
+    commentstyle=\color{gray}\itshape,
+    stringstyle=\color{purple},
+    numbers=left,
+    numberstyle=\tiny\color{gray},
+    backgroundcolor=\color{codebg},
+    stepnumber=1,
+    numbersep=5pt,
+    frame=single,
+    frameround=tttt,
+    breaklines=true,
+    showstringspaces=false,
+    tabsize=4,
+    captionpos=b
+}
+
+
+\title{Market Making with Deep Reinforcement Learning}
+\author{Taisiia Ibragimova}
+\date{\today}
+
+\begin{document}
+\input{title_kr}
+
+\maketitle
+
+\begin{abstract}
+This paper presents a deep reinforcement learning (DRL) framework for algorithmic market making on high-frequency limit order book data. Building on the solution of Hong Guo et al. (2023), we implement an attention-based neural architecture that processes multi-level order book snapshots to produce bid--ask spread and pricing-bias decisions. The agent is trained with Proximal Policy Optimization (PPO) and a Beta policy over continuous actions in $[0,1]$. Our refactored pipeline targets a single MOEX Si USD/RUB futures contract, with a latency-aware execution simulator, rolling microstructure features, and inventory-aware reward shaping. We further provide a realtime React monitoring dashboard for training playback, market visualization, and interactive baseline backtesting. 
+\end{abstract}
+\noindent\textbf{Keywords:} market making; deep reinforcement learning; limit order book; Proximal Policy Optimization; MOEX; inventory risk.
+
+\newpage
+\begin{otherlanguage}{russian}
+\begin{abstract}
+В работе рассматривается применение глубокого обучения с подкреплением к задаче алгоритмического маркет-мейкинга на высокочастотных данных биржевого стакана. За основу взят подход Hong Guo et al. (2023): используется архитектура с механизмом внимания, которая обрабатывает многоуровневые снимки стакана заявок и определяет ширину спреда между ценами покупки и продажи, а также смещение котировок относительно рыночной цены. Агент обучается с помощью Proximal Policy Optimization (PPO); для выбора непрерывных действий на отрезке $[0,1]$ используется бета-распределение. Предложенный процесс обучения и тестирования адаптирован к фьючерсному контракту MOEX Si USD/RUB и включает симулятор исполнения заявок с учетом задержки, скользящие микроструктурные признаки и reward-функцию, учитывающую риск накопления позиции. Дополнительно разработана панель на React для визуализации процесса обучения, рыночных данных и интерактивного сравнения с базовыми стратегиями.
+\end{abstract}
+\end{abstract}
+
+\noindent\textbf{Ключевые слова:} маркет-мейкинг; глубокое обучение с подкреплением; лимитный стакан; Proximal Policy Optimization; MOEX; риск инвентаря.
+\end{otherlanguage}
+
+\newpage
+\tableofcontents
+\pagebreak
+
+\section{Introduction}
+
+Algorithmic market making is one of the central tasks in modern electronic markets. A market maker continuously provides liquidity by posting bid and ask quotes, attempting to earn the spread while avoiding excessive inventory accumulation. This problem is especially challenging in high-frequency markets, where price changes, order-flow imbalance, and liquidity shocks can occur within very short event windows.
+
+Classical market-making models, such as Avellaneda and Stoikov's stochastic control framework, provide a principled way to link quoting decisions with inventory risk. However, these models rely on simplified assumptions about price dynamics and order arrivals, while real limit order book data contain richer microstructure information. In practice, market makers observe multiple price and volume levels, trade imbalance, short-term volatility, and changing liquidity conditions. These signals motivate data-driven approaches that can learn quoting policies directly from historical exchange data.
+
+Recent deep reinforcement learning methods extend this idea by treating market making as a sequential decision problem. In particular, attention-based neural architectures can process multi-level limit order book windows and combine them with the agent's inventory state. This work follows that direction and studies whether a DRL agent trained with PPO can produce competitive market-making behavior on MOEX Si USD/RUB futures data.
+
+The report develops a reproducible research prototype that combines limit order book preprocessing, latency-aware execution simulation, inventory-aware reward shaping, PPO training, and comparison with rule-based baselines. The empirical part evaluates the learned policy against Simple Fixed, Stoikov, and Avellaneda--Stoikov strategies and analyzes cumulative P\&L, inventory exposure, tail risk, and robustness limitations. The following section reviews the literature that motivates the classical, reinforcement-learning, and order-book representation components of the approach.
+
+
+\newpage
+\section{Literature Review}
+\subsection{Classical inventory-based market making}
+
+\paragraph{Avellaneda and Stoikov (2008).}
+Avellaneda and Stoikov's paper ``High-frequency trading in a limit order market'', published in \textit{Quantitative Finance} in 2008, formulates market making as a stochastic control problem. The authors derive optimal bid and ask quotes by balancing expected spread capture against inventory risk. The key idea is that the reservation price should shift against the current inventory, encouraging the market maker to reduce exposure.
+
+This paper is important for the present work because it provides the theoretical baseline for inventory-aware quoting. We use this idea both in the design of baseline strategies and in the reward function, where inventory penalties discourage excessive position accumulation. The main conclusion of Avellaneda and Stoikov is that optimal market making should not only maximize spread income, but also continuously control inventory risk.
+
+
+\subsection{Deep reinforcement learning for market making}
+
+\paragraph{Guo, Lin, and Huang (2023).}
+Guo, Lin, and Huang's paper ``Market Making with Deep Reinforcement Learning from Limit Order Books'', presented at IJCNN 2023, applies deep reinforcement learning to market making with limit order book inputs. The authors use a neural architecture that extracts information from LOB snapshots and trains a market-making policy through reinforcement learning. Their framework shows that DRL can learn adaptive quoting behavior from historical order book data.
+
+This work is the closest methodological reference for the present project. We adopt the general idea of using an attention-based LOB encoder and PPO-style policy optimization, but refactor the pipeline for MOEX Si futures data, add latency-aware execution, additional validation filters, and a monitoring dashboard. The main conclusion of Guo et al. is that LOB-based DRL policies can outperform simple rule-based strategies under their simulation assumptions, but robustness and realistic execution modeling remain important concerns.
+
+
+\subsection{Limit order book representation}
+
+\paragraph{Tsantekidis et al. (2020).}
+Tsantekidis et al.'s paper on deep learning for price prediction with stationary limit order book features studies how neural models can extract predictive patterns from multi-level order book data. The authors show that order book representation strongly affects model performance and that deep architectures can capture local and temporal dependencies in price and volume levels.
+
+This paper motivates the representation part of our model. In the present work, the LOB window is transformed into log-return and normalized-volume channels, processed by convolutional layers, and then passed to a sequence model. The main conclusion relevant to this project is that the structure of the order book should be explicitly encoded rather than compressed into only best bid, best ask, and mid-price features.
+
+\section{Research questions and Hypotheses}
+
+This project evaluates whether a DRL-based market-making agent can improve quoting performance on high-frequency MOEX Si futures data compared with rule-based strategies. The empirical analysis focuses not only on average P\&L, but also on inventory efficiency and tail risk. \\ 
+
+\textbf{H1: Profitability hypothesis.}
+The AttnLOB--PPO agent achieves higher average out-of-sample P\&L than the best rule-based baseline.
+\[
+H_0: \mu_{\mathrm{DRL}} \leq \max_b \mu_b,
+\qquad
+H_1: \mu_{\mathrm{DRL}} > \max_b \mu_b,
+\]
+where $b$ denotes Simple Fixed, Stoikov, or Avellaneda--Stoikov baselines. \\ 
+\\
+
+\textbf{H2: Inventory-efficiency hypothesis.}
+The AttnLOB--PPO agent achieves better inventory-adjusted profitability than the baselines, measured by PNL/MAP and Profit Ratio.
+\[
+H_0: Q_{\mathrm{DRL}} \leq \max_b Q_b,
+\qquad
+H_1: Q_{\mathrm{DRL}} > \max_b Q_b,
+\]
+where $Q$ is an inventory-adjusted performance metric. \\
+\\
+
+\textbf{H3: Tail-risk hypothesis.}
+The return distribution of the learned market-making policy remains heavy-tailed, so higher average P\&L does not necessarily imply uniformly stable performance.
+\[
+H_0: \text{episode returns are not heavy-tailed},
+\qquad
+H_1: \text{episode returns exhibit heavy tails}.
+\]
+This hypothesis is tested using skewness, excess kurtosis, normality tests, and downside-risk metrics such as VaR and CVaR.
+
+
+
+
+\newpage
+\section{Methodology}
+
+\subsection{Problem statement}
+
+We formulate market making as a Markov Decision Process (MDP) $(\mathcal{S}, \mathcal{A}, \mathcal{P}, \mathcal{R}, \gamma)$ where:
+
+\begin{table}[h]
+\centering
+\label{tab:rl_framework}
+
+\setlength{\tabcolsep}{7pt}
+\renewcommand{\arraystretch}{1.25}
+
+\begin{tabular}{@{} C{1.4cm} M{3.0cm} M{8.8cm} @{}}
+\toprule
+\textbf{Symbol} & \textbf{Meaning} & \textbf{Description} \\
+\midrule
+
+$\mathcal{S}$ 
+& State space 
+& The agent observes a window of limit order book snapshots, dynamic market features, and its current inventory position. \\
+
+\addlinespace[0.25em]
+
+$\mathcal{A}$ 
+& Action space 
+& The agent outputs two continuous values: pricing bias $a_1 \in [0,1]$ and spread width $a_2 \in [0,1]$, which are scaled into actual bid and ask quotes. \\
+
+\addlinespace[0.25em]
+
+$\mathcal{P}$ 
+& Transition dynamics 
+& Market prices evolve according to historical data, while trades are executed when the agent's quoted prices are competitive. \\
+
+\addlinespace[0.25em]
+
+$\mathcal{R}$ 
+& Reward function 
+& The agent receives rewards based on realized profit, inventory risk, and transaction costs. \\
+
+\addlinespace[0.25em]
+
+$\gamma$ 
+& Discount factor 
+& Future rewards are discounted with $\gamma = 0.99$. \\
+
+\bottomrule
+\end{tabular}
+\caption{\textit{Main components of the RL framework}}
+\end{table}
+
+\vspace{1em}
+\subsection{State representation}
+
+The state consists of three components:
+
+\subsubsection{Limit order book window}
+For each time step $t$, we extract a window of $T$ consecutive order book snapshots. Each snapshot contains:
+\begin{itemize}
+    \item Bid prices and volumes for $L$ levels: $\{p_b^{(i)}, v_b^{(i)}\}_{i=1}^{L}$
+    \item Ask prices and volumes for $L$ levels: $\{p_a^{(i)}, v_a^{(i)}\}_{i=1}^{L}$
+\end{itemize}
+
+The raw prices are transformed into log-returns:
+\begin{equation}
+    r_t^{(i)} = \log\left(\frac{p_t^{(i)} + \epsilon}{p_{t-1}^{(i)} + \epsilon}\right)
+\end{equation}
+
+where $\epsilon = 10^{-9}$ prevents numerical issues. Volumes are normalized using max-normalization:
+\begin{equation}
+    \tilde{v}_t^{(i)} = \frac{v_t^{(i)}}{\max(\|v\|_{\infty}, \epsilon_{\mathrm{vol}})}
+\end{equation}
+where $\tilde{v}_t^{(i)}$ is the normalized volume at snapshot $t$ and channel $i$;
+$v_t^{(i)}$ is the corresponding raw quoted volume (contracts at one bid or ask level);
+$\|v\|_{\infty} = \max_{t', i'} |v_{t'}^{(i')}|$ is the maximum raw volume over the
+entire observation window---all $T$ snapshots and all $2L$ ask/bid volume channels---so
+each value is expressed as a fraction of the deepest liquidity seen in that window.
+
+The final LOB representation is a tensor of shape $(T, 4L)$ containing log-returns and normalized volumes for all levels.
+
+\vspace{1.5em}
+\subsubsection{Dynamic market features}
+We compute rolling-window features that capture market microstructure dynamics:
+
+\begin{table}[h]
+\centering
+\label{tab:market_features}
+\begin{tabular}{p{2.8cm} p{5cm} p{7cm}}
+\toprule
+\tablehead{Abbreviation} & \tablehead{Formula} & \tablehead{Description} \\
+\midrule
+
+\textbf{RV} &
+$\sqrt{\sum_{i=t-w+1}^{t} r_i^2}$ &
+\hp{Realized volatility} over multiple windows $w \in \{50, 200, 1000\}$ events. It measures recent price variability. \\
+
+\textbf{RSI} &
+$\dfrac{\sum_{i=t-w+1}^{t} \max(0, r_i)}{\sum_{i=t-w+1}^{t} |r_i| + \epsilon}$ &
+\hp{Relative strength index}. A momentum indicator that compares positive returns to total absolute returns. \\
+
+\textbf{OFI} &
+$\sum_{i=t-w+1}^{t} \mathrm{sign}(d_i)\cdot s_i$ &
+\hp{Order flow imbalance}. Captures signed trade volume, where $d_i$ is trade direction and $s_i$ is trade size. \\
+
+\textbf{OSI} &
+$\sum_{i=t-w+1}^{t} \left(v_{b,1}^{(i)} - v_{a,1}^{(i)}\right)$ &
+\hp{Order size imbalance}. Measures the volume imbalance at the best bid and best ask levels. \\
+
+
+\bottomrule
+\end{tabular}
+\caption{\textit{Market features used in the state representation}}
+\end{table}
+
+These features are computed for multiple window sizes and concatenated into a dynamic feature vector $\mathbf{d}_t$.
+
+\vspace{1em}
+\subsubsection{Agent state}
+The agent's internal state includes:
+\begin{itemize}
+    \item Current inventory $I_t$ (in units)
+    \item Time remaining in episode: $\tau_t = (T_{episode} - t) / T_{episode}$
+\end{itemize}
+
+\vspace{1em}
+\subsection{Action space and execution}
+
+The agent outputs two continuous actions $a_1, a_2 \in [0,1]$, which are transformed into market quotes:
+\[
+\begin{alignedat}{2}
+\mathrm{\textit{bias}} \;&=\; a_1 \cdot \hp{max\_bias} \cdot m_t \\[2pt]
+\mathrm{\textit{spread}} \;&=\; a_2 \cdot \hp{max\_spread} \cdot m_t 
+\end{alignedat}
+\]
+
+\[
+\begin{alignedat}{2}
+p_{\mathrm{\textit{ref}}} \;&=\; m_t - \mathrm{sign}(I_t)\cdot \mathrm{\textit{bias}} \\[2pt]
+p_{\mathrm{\textit{ask}}} \;&=\; p_{\mathrm{\textit{ref}}} + \mathrm{\textit{spread}}/2 \\[2pt]
+p_{\mathrm{\textit{bid}}} \;&=\; p_{\mathrm{\textit{ref}}} - \mathrm{\textit{spread}}/2
+\end{alignedat}
+\]
+where $m_t$ is the current mid-price. The spread is floored at
+$\max(\hp{min\_spread\_ticks}\cdot\delta,\; \hp{min\_spread\_bps}\cdot 10^{-4}\cdot m_t)$,
+so the agent cannot collapse to a zero-width quote and is kept slightly outside the touch.
+
+Inventory skew is capped to half the spread so quotes cannot cross themselves.
+Prices are rounded to the tick grid with ask rounded up and bid rounded down to
+preserve the requested width:
+\[
+\begin{aligned}
+p_{\mathrm{\textit{ask}}} &= \left\lceil p_{\mathrm{\textit{ask}}} / \delta \right\rceil \cdot \delta,\\
+p_{\mathrm{\textit{bid}}} &= \left\lfloor p_{\mathrm{\textit{bid}}} / \delta \right\rfloor \cdot \delta.
+\end{aligned}
+\]
+
+Quotes become active after $\ell =$ \hp{latency\_events} ticks. Fills are
+determined by the latency-aware execution model described in
+Section~\ref{sec:trade_execution}.
+
+\vspace{2em}
+\subsection{Reward function}
+
+The reward combines realized and unrealized P\&L with inventory and idle
+penalties. All monetary terms are normalized by the episode's initial mid price
+(\hp{price\_scale}). Let $\Delta U_t$ denote the change in unrealized P\&L at
+step $t$, and let $r^{\mathrm{real}}_t$ be realized P\&L from executed trades
+minus transaction costs. The per-step reward is:
+\[
+\boxed{
+\begin{aligned}
+r_t ={}& r^{\mathrm{real}}_t
++ w_u \,\Delta U_t
++ b^{\mathrm{fill}}_t
+- \lambda_{\mathrm{inv}}\, p^{\mathrm{inv}}_t
+- \lambda_{\mathrm{idle}}\, p^{\mathrm{idle}}_t
+- p^{\mathrm{liq}}_t
+\end{aligned}
+}
+\]
+
+where $w_u = \hp{unrealized\_pnl\_weight}$ (default $0.5$),
+$b^{\mathrm{fill}}_t = \hp{fill\_bonus} \cdot n_{\mathrm{trades},t}$,
+and liquidation penalty $p^{\mathrm{liq}}_t$ is applied only at episode end if
+inventory is force-closed.
+
+\begin{table}[!htbp]
+\centering
+\label{tab:reward_components}
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{p{5.4cm} p{10.0cm}}
+\toprule
+\tablehead{Component} & \tablehead{Description} \\
+\midrule
+
+$r^{\mathrm{real}}_t$ &
+Realized trade P\&L minus fees, divided by \hp{price\_scale}. \\
+
+$w_u \,\Delta U_t$ &
+Mark-to-market change in open positions; provides inventory-risk feedback
+before positions are closed. \\
+
+$p^{\mathrm{inv}}_t$ &
+Exposure penalty activated above grace threshold
+\hp{grace\_per}: $p^{\mathrm{inv}}_t =
+\lambda_{\mathrm{inv}} \left(\frac{\mathrm{inv\_ratio}_t -
+\mathrm{grace\_per}}{1-\mathrm{grace\_per}}\right)^{\gamma_{\mathrm{inv}}}$
+for $\mathrm{inv\_ratio}_t > \mathrm{grace\_per}$. \\
+
+$p^{\mathrm{idle}}_t$ &
+Idle penalty based on the fraction of inventory-holding steps without fills. \\
+
+$p^{\mathrm{liq}}_t$ &
+Optional legacy liquidation adjustment when \hp{use\_risk\_adjustment} is enabled;
+disabled in the default Si configuration. \\
+
+\bottomrule
+\end{tabular}
+\caption{\textit{Reward function components (default \hp{reward\_mode=full})}}
+\end{table}
+
+Portfolio value evolves as $\mathrm{PNL}_t = C_t + I_t m_t$. At episode
+termination, any remaining inventory is closed at the final mid price via FIFO
+position accounting.
+
+
+\vspace{2em}
+\subsubsection*{Optional P\&L discounting}
+
+Our codebase has an optional time-based P\&L discounting mechanism
+(\hp{pnl\_time\_discount}, \hp{use\_risk\_adjustment}) from earlier
+experiments. When enabled, positions held longer receive discounted profit
+contributions via exponential or linear decay. In the current Si futures
+configuration these options are disabled; the default reward uses direct FIFO
+realized P\&L and mark-to-market unrealized changes as described above.
+
+
+
+
+\vspace{2em}
+\subsection{Neural architecture}
+\vspace{0.5em}
+
+Our AttnLOB architecture processes the order book window through three main stages:
+convolutional feature extraction, sequence modeling, and policy/value prediction.\\
+
+\noindent\textbf{1. Convolution}
+\begin{table}[!htbp]
+\centering
+\label{tab:attnlob_conv}
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{p{2.8cm} p{5.8cm} p{6.6cm}}
+\toprule
+\tablehead{Stage} & \tablehead{Operation} & \tablehead{Description} \\
+\midrule
+
+Input &
+$\mathbf{X} \in \mathbb{R}^{T \times 4L}$ 
+& \tabletext{Input limit order book window.} \\
+
+Reshape &
+$\mathbf{X}' = \mathrm{Reshape}(\mathbf{X}) \in \mathbb{R}^{1 \times T \times 4L}$ &
+\tabletext{Adds a channel dimension before convolution.} \\
+
+Conv block 1 &
+$\mathbf{H}_1 = \mathrm{Conv2D}_{(1,2)}(\mathbf{X}')$ &
+\tabletext{Pairs adjacent LOB channels (neighboring ask/bid returns or volumes) and halves the feature width; extracts very local microstructure.} \\
+
+Conv block 2 &
+$\mathbf{H}_2 = \mathrm{Conv2D}_{(1,5)}(\mathbf{H}_1)$ &
+\tabletext{Aggregates several compressed channels at once, spanning multiple book levels; captures depth profile and ask--bid asymmetry.} \\
+
+Conv block 3 &
+$\mathbf{H}_3 = \mathrm{Conv2D}_{(1,4)}(\mathbf{H}_2)$ &
+\tabletext{Final local mixing in the compressed space (no temporal downsampling); refines level-wise patterns before the $1{\times}1$ merge.} \\
+
+Activation &
+$\mathbf{H}_{\mathrm{conv}} = \mathrm{ReLU}(\mathbf{H}_3) \in \mathbb{R}^{B \times T' \times C}$ &
+\tabletext{Final convolutional representation after nonlinearity.} \\
+
+\bottomrule
+\end{tabular}
+\caption{Convolutional feature extraction in the AttnLOB model}
+\end{table}
+
+\vspace{0.5em}
+\noindent\textbf{2. Inception module}
+\vspace{0.5em}
+
+\noindent The convolutional features are passed through a 1D Inception module with parallel temporal filters:
+\begin{equation}
+    \mathbf{H}_{\text{incept}} = \text{Concat}[\text{Conv1D}_{k=1}, \text{Conv1D}_{k=3}, \text{Conv1D}_{k=5}, \text{MaxPool}](\mathbf{H}_{\text{conv}})
+\end{equation}
+These paths capture one-step, short-, and medium-range patterns, together with sudden peaks, allowing the Transformer to select the most relevant scale for quoting.
+
+
+\vspace{5em}
+\noindent\textbf{3. Transformer encoder}
+\vspace{0.5em}
+
+\noindent A transformer encoder processes the temporal sequence:
+\begin{equation}
+    \mathbf{H}_{\text{trans}} = \text{TransformerEncoder}(\mathbf{H}_{\text{incept}})
+\end{equation}
+
+\noindent Convolutions and Inception mostly look at \emph{nearby} timesteps.
+The Transformer lets each step also look at \emph{any earlier step} in the window via self-attention — e.g.\ a spike a while ago can still affect the quote now.
+We take only the last timestep, $\mathbf{h}_T = \mathbf{H}_{\text{trans}}[:, -1, :]$, because it corresponds to the current market state while self-attention has already incorporated information from the entire LOB window.
+
+
+\vspace{2em}
+\noindent\textbf{4. Feature fusion}
+\vspace{0.5em}
+
+\noindent The LOB features are concatenated with agent state and dynamic features:
+\begin{equation}
+    \mathbf{z}_t = \text{Concat}[\mathbf{h}_t, I_t, \tau_t, \mathbf{d}_t]
+\end{equation}
+
+\medskip
+\noindent where:
+\begin{itemize}[noitemsep,topsep=2pt]
+    \item $\mathbf{h}_t \in \mathbb{R}^{d_h}$ --- LOB embedding from the encoder;
+    \item $\mathbf{d}_t \in \mathbb{R}^{d_d}$ --- rolling microstructure features (RV, RSI, OFI, OSI);
+    \item $I_t \in [-1,1]$ --- inventory normalized by \hp{max\_inventory\_units};
+    \item $\tau_t \in [0,1]$ --- fraction of episode time remaining
+    
+\end{itemize}
+\noindent
+The market view $\mathbf{h}_t$ alone does not tell the agent its position or how long it can still trade; $I_t$ and $\tau_t$ supply that context, and $\mathbf{d}_t$ adds compact summary statistics that complement the raw LOB window.
+The combined vector $\mathbf{z}_t$ is fed to both the policy head (bias, spread) and the value head.
+
+
+\vspace{2em}
+\noindent\textbf{5. Policy head}
+\vspace{0.5em}
+
+\noindent
+The combined state vector $\mathbf{z}_t$ is passed through a two-layer MLP
+(\texttt{Linear $\rightarrow$ ReLU $\rightarrow$ Linear}) that outputs four
+raw scalars $\mathbf{r}_t \in \mathbb{R}^{4}$.
+They parameterize two independent Beta distributions---one for pricing
+bias $a_1$ and one for spread width $a_2$, both in $[0,1]$:
+\begin{align}
+    \alpha_i 
+    &= \mathrm{clip}\!\big(\mathrm{softplus}(r_{t,2i-1}) + 1,\; \alpha_{\min},\, \alpha_{\max}\big), \\
+    \beta_i 
+    &= \mathrm{clip}\!\big(\mathrm{softplus}(r_{t,2i}) + 1,\; \beta_{\min},\, \beta_{\max}\big),
+    \qquad i \in \{1,2\}.
+\end{align}
+
+\noindent At each step the agent samples (or takes the mean of) each action:
+\begin{equation}
+    a_i \sim \mathrm{Beta}(\alpha_i, \beta_i), \qquad a_i \in [0,1].
+\end{equation}
+The pair $(a_1, a_2)$ is then scaled into bid/ask quotes as in
+Section~3.3. \\
+
+
+\noindent\textit{Why Beta?}
+Both actions must stay inside $[0,1]$ by construction.
+A Gaussian policy would need clipping, which distorts gradients;
+Beta gives a smooth, bounded distribution natively on the unit interval.
+Two separate Betas let bias and spread vary independently: e.g.\ a wide spread
+with little inventory skew, or the opposite. \\
+
+\noindent\textit{Exploration vs.\ exploitation.}
+During training, actions are sampled from the Beta distributions, so
+identical market states can produce slightly different quotes---this
+exploration is required for PPO to learn.
+At evaluation, we use the \emph{mean} $\mathbb{E}[a_i] = \alpha_i/(\alpha_i+\beta_i)$
+for a deterministic policy.
+The concentration $c_i = \alpha_i + \beta_i$ controls how tight the
+distribution is: large $c_i$ $\Rightarrow$ actions close to the mean; small
+$c_i$ $\Rightarrow$ more randomness. \\
+
+
+\noindent\textit{Warm start.}
+Before training, the final linear layer is initialized so that the policy
+starts near reasonable quotes rather than random noise: default means are
+$a_1 \approx 0.5$ (moderate bias) and $a_2 \approx 0.35$ (moderate spread),
+with concentration $c \approx 4$ (mild but non-degenerate exploration).
+This stabilizes early rollouts while the value network is still inaccurate.
+
+
+\vspace{2em}
+\noindent\textbf{6. Value head}
+\vspace{0.5em}
+
+\noindent
+The same vector $\mathbf{z}_t$ is also passed through a separate two-layer MLP
+(\texttt{head\_value} in code) that outputs a single scalar:
+\begin{equation}
+    V_t = \mathrm{MLP}_{\mathrm{value}}(\mathbf{z}_t) \in \mathbb{R}.
+\end{equation}
+$V_t$ is the critic's estimate of how much discounted future reward
+the agent can still earn from state $s_t$.
+It is not an action; PPO uses it
+only during training to compute advantages and to fit the value head to
+observed returns.
+Both heads share the backbone up to $\mathbf{z}_t$ but have separate
+final linear layers, so the encoder learns features useful for quoting and for forecasting cumulative P\&L.
+
+\vspace{2em}
+\subsection{Training algorithm}
+\label{sec:training_algorithm}
+
+\noindent
+AttnLOB is trained with Proximal Policy Optimization (PPO)~\cite{schulman2017proximal}
+in an actor--critic setup:
+the \textbf{policy head} (actor) chooses quotes; the \textbf{value head}
+(critic) estimates how good each state is.
+Both heads are updated from the same rollout buffer after every batch of
+environment interaction.
+
+\medskip
+\noindent\textbf{Rollout collection.}
+Training alternates \emph{collect} $\rightarrow$ \emph{update}:
+$\mathbf{z}_t \;\rightarrow\; (a_t,\,\log\pi_{\mathrm{old}},\,V_t) \;\rightarrow\; \text{env step}(r_t) \;\rightarrow\; \mathcal{B}$. \\
+
+\noindent
+Each \emph{update} in \texttt{config/train/train.yaml} corresponds to one
+training episode on a slice of a training day
+(\hp{episode\_len\_events=3000} ticks, ${\approx}30$~s of market time).
+Transitions from 1 or more episodes are concatenated until the buffer holds
+at least \hp{steps\_per\_update} \hp{=4096} steps; then a single PPO gradient step
+is applied to all shared backbone, policy-head, and value-head
+parameters.
+GAE is computed within each episode.
+
+\medskip
+\noindent\textbf{Advantage estimation (GAE).}
+The value head outputs $V_t = V_\theta(s_t)$: the critic's estimate of the
+discounted return from tick~$t$ to episode end.
+It enters temporal-difference errors when advantages are computed with
+GAE($\lambda$):
+\begin{align}
+    \delta_t &= r_t + \gamma V_{t+1} - V_t, \\
+    \hat{A}_t &= \sum_{l=0}^{\infty} (\gamma \lambda)^{l}\, \delta_{t+l},
+\end{align}
+with $\gamma = 0.99$ and $\lambda = 0.95$.
+Returns used to train the critic are $\hat{R}_t = \hat{A}_t + V_t$.
+Intuitively, $\delta_t$ compares the reward actually received plus the
+critic's forecast for the next step against the critic's forecast for the
+current step; $\hat{A}_t$ aggregates these errors over the rest of the
+episode.
+Large positive $\hat{A}_t$ means the taken action did better than the critic
+expected---the policy head should become more likely to repeat it.
+
+\medskip
+\noindent\textbf{Policy update (clipped surrogate).}
+Only the policy head parameters enter the action distribution, but the loss
+depends on advantages that used $V_t$ from the value head.
+The importance ratio compares new and old policy probabilities for the
+same sampled actions $a_t$:
+\begin{equation}
+    \rho_t(\theta) = \frac{\pi_{\theta}(a_t \mid s_t)}{\pi_{\theta_{\mathrm{old}}}(a_t \mid s_t)}.
+\end{equation}
+PPO limits how much the policy can change in one update:
+\begin{equation}
+    L^{\mathrm{CLIP}}(\theta) = \mathbb{E}_t\!\left[
+        \min\!\big(
+            \rho_t(\theta)\,\hat{A}_t,\;
+            \mathrm{clip}(\rho_t(\theta), 1-\epsilon, 1+\epsilon)\,\hat{A}_t
+        \big)
+    \right],
+    \qquad \epsilon = 0.2.
+\end{equation}
+
+\medskip
+\noindent\textbf{Value-head fit and entropy bonus.}
+The value head is trained to match the return targets:
+\begin{equation}
+    L^{\mathrm{VF}}(\theta) = \mathbb{E}_t\!\left[(V_t - \hat{R}_t)^2\right].
+\end{equation}
+An entropy bonus on the Beta policy encourages exploration early in training:
+\begin{equation}
+    H[\pi_\theta] = \mathbb{E}_t\!\left[-\log\pi_\theta(a_t \mid s_t)\right].
+\end{equation}
+The full loss optimized by Adam ($\mathrm{lr}=5\times10^{-4}$) is
+\begin{equation}
+    L(\theta) =
+    -L^{\mathrm{CLIP}}(\theta)
+    + c_v\, L^{\mathrm{VF}}(\theta)
+    - c_e\, H[\pi_\theta],
+    \qquad c_v = 0.5,\; c_e = 0.003.
+\end{equation}
+Each PPO update runs $8$ epochs over shuffled minibatches of size $256$.
+Learning rate decays slowly (\hp{lr\_decay\_steps=25000} SGD steps,
+\hp{lr\_decay\_rate=0.95}) so that policy means do not freeze after only
+${\approx}100$ updates, as happened when decay was calibrated for shorter
+rollouts.
+
+\medskip
+\noindent
+Table~\ref{tab:ppo_roles} summarizes which architectural component is
+responsible for each quantity in the training loop.
+
+\begin{table}[!htbp]
+\centering
+
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{p{3.2cm} p{4.5cm} p{6.3cm}}
+\toprule
+\textbf{\tablehead{Quantity}} & \textbf{\tablehead{Produced by}} & \textbf{\tablehead{Used for}} \\
+\midrule
+
+$\mathbf{z}_t$ &
+Shared backbone (Neural architecture, steps~1--4) &
+Input to both heads. \\
+
+$a_t$, $\log\pi(a_t \mid s_t)$ &
+Policy head $\rightarrow$ Beta$(\alpha_i,\beta_i)$ &
+Environment actions; PPO policy ratio. \\
+
+$V_t$ &
+Value head &
+GAE / TD errors; value loss $L^{\mathrm{VF}}$. \\
+
+$r_t$ &
+Simulator reward (Section~3.4) &
+Advantage and return targets. \\
+
+$\hat{A}_t$, $\hat{R}_t$ &
+GAE on stored $(r_t, V_t)$ &
+Policy gradient; critic targets. \\
+
+\bottomrule
+\end{tabular}
+\caption{\textit{Mapping from network outputs to PPO training signals}}
+\label{tab:ppo_roles}
+\end{table}
+
+
+\newpage
+
+\section{Implementation pipeline}
+
+This section details the implementation pipeline with code snippets and explanations of key components.
+
+\subsection{Data loading and preprocessing}
+
+CSV files containing limit order book snapshots are loaded via \texttt{parse\_split()}. The function extracts columns for bid/ask prices and volumes at multiple levels, mid-price, best bid/ask, trade direction, price, and size:
+
+\begin{lstlisting}[language=Python,caption={\textit{Limit order book data loading (\texttt{parse\_split()})}}]
+def parse_split(data_cfg, split_key):
+    # Load CSV files
+    df = pd.read_csv(p)
+    L = data_cfg.levels
+    
+    askp = df[_colnames("ask", L, "price")].to_numpy(np.float32)
+    askv = df[_colnames("ask", L, "volume")].to_numpy(np.float32)
+    bidp = df[_colnames("bid", L, "price")].to_numpy(np.float32)
+    bidv = df[_colnames("bid", L, "volume")].to_numpy(np.float32)
+    mid  = df[data_cfg.cols.mid].to_numpy(np.float32)
+    # ... extract trade data, market volumes, etc.
+\end{lstlisting}
+
+Each day's data is stored as a dictionary with numpy arrays for efficient access during training.
+
+\medskip
+\noindent\textbf{Data validation.}
+Raw CSV snapshots can contain stale quotes, timestamp gaps, or corrupted prices.
+We validate data at three stages via \texttt{utils/validation.py}:
+
+\begin{table}[!htbp]
+\centering
+\renewcommand{\arraystretch}{1.15}
+\setlength{\tabcolsep}{5pt}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{4.5cm} >{\raggedright\arraybackslash}p{10.5cm} X}
+\toprule
+\tablehead{Function} & \tablehead{Checks} \\
+\midrule
+
+
+\texttt{validate\_quotes()} &
+Finite, positive mid/bid/ask; ordering $\mathrm{bid}\le\mathrm{mid}\le\mathrm{ask}$;
+relative deviation from mid $\le$ \hp{max\_rel\_dev} (default 30\%);
+trade prices when \hp{trade\_size}$>0$.
+Logs the fraction of failing rows per file. \\
+
+
+\texttt{build\_valid\_starts()} &
+Boolean mask \texttt{valid\_starts} on each day: an index is valid only if a full
+episode of length \hp{episode\_len\_events} fits without crossing a timestamp gap
+($>$2~s), a mid jump ($>$0.5\%), or a flat mid run ($>$300 ticks).
+Training samples $t_0$ only from valid indices when the mask is present. \\
+
+
+\texttt{validate\_env\_step()} &
+Called inside \texttt{MMEnv.step()}: raises on non-finite or mis-ordered quotes;
+warns if bid/ask deviate from mid by more than 30\%. \\
+
+\bottomrule
+\end{tabularx}
+\caption{\textit{Data validation pipeline}}
+\label{tab:data_validation}
+\end{table}
+
+\noindent
+After loading, \texttt{train.py} runs \texttt{validate\_quotes()} on train, validation,
+and test splits.
+When \texttt{valid\_starts} is attached to a day, random episode sampling restricts
+$t_0$ to structurally continuous segments; sequential dashboard mode skips invalid
+chunks the same way.
+LOB $z$-normalization statistics are also guarded against \texttt{NaN}/\texttt{Inf}
+before training starts.
+
+\begin{lstlisting}[language=Python,caption={\textit{Quote-level validation (\texttt{validate\_quotes()})}}]
+def validate_quotes(mid, best_bid, best_ask, trade_price=None,
+                    trade_size=None, max_rel_dev=0.30, context=""):
+    mask = np.ones(len(mid), dtype=bool)
+    mask &= np.isfinite(mid) & (mid > 0)
+    mask &= np.isfinite(best_bid) & (best_bid > 0)
+    mask &= np.isfinite(best_ask) & (best_ask > 0)
+    mask &= (best_bid <= mid) & (best_ask >= mid)
+    mask &= (np.abs(best_bid - mid) / mid <= max_rel_dev)
+    mask &= (np.abs(best_ask - mid) / mid <= max_rel_dev)
+    # ... trade-price checks when trade_size > 0 ...
+    return mask
+\end{lstlisting}
+
+\subsection{Dynamic feature extraction}
+Market microstructure features are computed with rolling sums over configurable
+window sizes (\hp{rv\_ws}, \hp{rsi\_ws}, \hp{ofi\_ws}, \hp{osi\_ws}).
+Each feature is a column in $\mathbf{d}_t$; \texttt{stack\_dynamic()} stacks
+them and forward-fills the initial \texttt{NaN} warm-up rows:
+
+\begin{lstlisting}[language=Python,caption={\textit{Rolling microstructure features (\texttt{dyn\_features.py})}}]
+def _rolling_sum(x, w):
+    c = np.cumsum(x, dtype=np.float64)
+    out = c.copy()
+    out[w:] = c[w:] - c[:-w]                 # sum over last w ticks
+    out[:w-1] = np.nan
+    return out
+
+def realized_vol(mid, w):
+    r = np.diff(np.log(np.clip(mid, 1e-9, None)), prepend=mid[:1])
+    return np.sqrt(_rolling_sum(r * r, w))   # RV = sqrt(sum r_i^2)
+
+def rsi(mid, w):
+    r = np.diff(mid, prepend=mid[:1])
+    up = np.clip(r, 0, None)
+    dn = np.clip(-r, 0, None)
+    rs = _rolling_sum(up, w) / (_rolling_sum(dn, w) + 1e-12)
+    return rs / (1 + rs)                     # RSI in [0, 1]
+
+def ofi(trade_dir, trade_sz, w):
+    signed_vol = np.sign(trade_dir) * trade_sz
+    return _rolling_sum(signed_vol, w)       # signed trade volume
+
+def osi_best(askv1, bidv1, w):
+    return _rolling_sum(bidv1 - askv1, w)    # best-level volume imbalance
+\end{lstlisting}
+
+\subsection{LOB window construction}
+
+For each timestep $t$, we extract a sliding window of $T$ consecutive LOB snapshots. Prices are converted to log-returns and volumes are max-normalized:
+
+\begin{lstlisting}[language=Python,caption={\textit{LOB window construction (\texttt{build\_lob\_window()})}}]
+def build_lob_window(day, idx, levels, T, norm_stats, device):
+    # Extract window [idx-T+1 : idx+1]
+    lob = np.concatenate([
+        day["askp"][sl, :levels],
+        day["askv"][sl, :levels],
+        day["bidp"][sl, :levels],
+        day["bidv"][sl, :levels],
+    ], axis=1)
+    
+    # Convert prices to log-returns
+    lobp = np.diff(
+        np.log(np.clip(lob[:, :levels] + 1e-9, 1e-9, None)),
+        axis=0, prepend=lob[:1, :levels]
+    )
+    # Max-normalize volumes
+    lobv = maxnorm(lob[:, levels:], None, 1e-6)
+    X = np.concatenate([lobp, lobv], axis=1)
+    
+    # Apply z-normalization if stats provided
+    if norm_stats is not None:
+        m, s = norm_stats
+        X = apply_znorm(X, m, s)
+    
+    return torch.tensor(X, dtype=torch.float32).to(device)
+\end{lstlisting}
+
+Normalization statistics (mean and std) are fit on the train split only:
+up to 512 evenly spaced sliding LOB windows per train day (same $T$-tick
+preprocessing as at inference), then applied to val/test to prevent leakage.
+
+\subsection{Trading environment}
+
+The \texttt{MMEnv} class implements the market-making environment. The \texttt{step()} method converts agent actions to market quotes and executes trades:
+
+\begin{lstlisting}[language=Python,caption={\textit{Trading environment step (\texttt{MMEnv.step()})}}]
+def step(self, a):
+    a1 = float(np.clip(a[0], 0, 1))  # bias
+    a2 = float(np.clip(a[1], 0, 1))  # spread
+    
+    m = self.mid[self.t]
+    bias = a1 * self.max_bias * m
+    spread = a2 * self.max_spread * m
+    
+    # Enforce minimum spread
+    min_spread = max(2 * self.tick_size, m * 0.0001)
+    spread = max(spread, min_spread)
+    
+    # Compute reference price with inventory skew
+    p_ref = m - np.sign(self.inv) * bias
+    p_ask = p_ref + spread / 2
+    p_bid = p_ref - spread / 2
+    
+    # Round to tick grid: ask up, bid down
+    p_ask = math.ceil(p_ask / self.tick_size) * self.tick_size
+    p_bid = math.floor(p_bid / self.tick_size) * self.tick_size
+    
+    # Execute trades if quotes are competitive
+    # ... trade execution logic ...
+    
+    # Compute reward
+    r = self._compute_reward(...)
+    
+    self.t += 1
+    return state, r, done, info
+\end{lstlisting}
+
+The environment maintains inventory and cash positions, tracks open positions for P\&L discounting, and enforces constraints (max inventory, tick size, minimum spread).
+
+\newpage
+\subsection{Trade execution logic}
+\label{sec:trade_execution}
+
+After computing bid and ask quotes, the environment applies a
+\textbf{latency-aware passive maker model}. Quotes submitted at tick~$t$ become
+active on the exchange at tick~$t + \ell$, where $\ell =$
+\hp{latency\_events} (default~$1$). Fills are matched against the market state
+at subsequent ticks using the currently active quote.
+
+\subsubsection{Execution conditions}
+
+For each side, three fill modes are evaluated in order of precedence:
+
+\begin{enumerate}[leftmargin=1.4em,itemsep=0.35em]
+    \item \textbf{Active VWAP cross} (\hp{allow\_active\_vwap=true}): models
+    aggressive taking when the agent's quote is deep enough to sweep multiple
+    opposite-side levels.
+    The environment walks the first \hp{vwap\_levels} ask (buy) or bid (sell)
+    prices and volumes at tick~$t$.
+    For a buy, level~$i$ is \emph{crossed} if $p^{(i)}_{\mathrm{ask}} \le p_{\mathrm{bid}}^{\mathrm{agent}}$;
+    for a sell, if $p^{(i)}_{\mathrm{bid}} \ge p_{\mathrm{ask}}^{\mathrm{agent}}$.
+    Levels are scanned in book order until the first non-crossed price; only
+    crossed rungs enter the VWAP:
+    \[
+        p_{\mathrm{VWAP}} =
+        \frac{\sum_{i \in \mathcal{C}} p^{(i)} v^{(i)}}{\sum_{i \in \mathcal{C}} v^{(i)}},
+    \]
+    where $\mathcal{C}$ is the set of crossed levels within the first
+    \hp{vwap\_levels} rungs.
+    This mode triggers only when $|\mathcal{C}| \ge 2$ (otherwise the fill falls
+    through to passive best-level logic).
+    The agent fills at $p_{\mathrm{VWAP}}$---not at its own quote---with volume = 
+   the minimum of \texttt{min\_unit}, $\sum_{i\in\mathcal{C}} v^{(i)}$, and inventory room
+    Intuitively, a wide or off-market quote that lifts two or more levels pays
+    the volume-weighted average of those levels, capturing taker impact rather
+    than maker rebate semantics.
+    \item \textbf{Passive best-level cross}: if the best opposite quote crosses
+    the agent's price, fill at the agent's quote price with volume capped by
+    top-of-book size.
+    \item \textbf{Passive trade-price cross}: if a recorded trade at the current
+    tick crossed the agent's quote, fill at the agent's price with volume
+    capped by \hp{trade\_size}.
+\end{enumerate}
+
+Inventory limits are enforced before any fill. When both sides would fill in
+the same step, the environment prioritizes position closing over opening new
+exposure; if inventory is flat, the side with stronger price crossing is
+selected.
+
+\subsubsection{Position tracking and P\&L calculation}
+
+Open positions are tracked in FIFO queues for long and short legs. When a trade
+executes, the environment first closes opposite positions and then opens any
+remaining volume at the fill price. Realized P\&L is computed directly from
+entry and exit prices unless legacy risk adjustment is enabled.
+
+At each step, unrealized P\&L is computed by marking all open positions to the
+current mid price. The change in unrealized P\&L contributes to the reward via
+\hp{unrealized\_pnl\_} \hp{weight}.
+
+\subsubsection{Final liquidation}
+
+At episode termination, any remaining inventory is closed at the final mid price
+through FIFO liquidation. Positions, cash, and inventory counters are reset for
+the next episode.
+
+\subsection{Model architecture}
+
+The AttnLOB model processes LOB windows through convolutional layers, an Inception module, and a transformer encoder:
+
+\begin{lstlisting}[language=Python,caption={\textit{AttnLOB model architecture}}]
+class AttnLOB(nn.Module):
+    def __init__(self, in_T, in_feat, hid, attn_heads, attn_dim, 
+                 dropout, concat_dynamic=True, dyn_dim=0):
+        # 2D convolutions for LOB processing
+        self.conv = nn.Sequential(
+            nn.Conv2d(1, 32, (1,2), stride=(1,2)),
+            nn.ReLU(),
+            nn.Conv2d(32, 32, (1,5), stride=(1,5)),
+            nn.ReLU(),
+            nn.Conv2d(32, 32, (1,4)),
+            nn.ReLU()
+        )
+        
+        # Inception module with parallel 1D convolutions
+        self.incept = Inception1D(64, hid)
+        
+        # Transformer encoder
+        attn_layer = nn.TransformerEncoderLayer(
+            d_model=hid*4, nhead=attn_heads,
+            dim_feedforward=attn_dim, dropout=dropout,
+            batch_first=True
+        )
+        self.enc = nn.TransformerEncoder(attn_layer, num_layers=1)
+        
+        # Policy (Beta parameters) and value heads
+        self.head_policy = nn.Sequential(
+            nn.Linear(final_in, hid), nn.ReLU(),
+            nn.Linear(hid, 2 * n_actions)  # alpha, beta per action
+        )
+        self.head_value = nn.Sequential(
+            nn.Linear(final_in, hid), nn.ReLU(),
+            nn.Linear(hid, 1)
+        )
+\end{lstlisting}
+
+The forward pass concatenates LOB features (from the transformer), agent state
+(inventory, time remaining), and dynamic features. PPO applies
+$\mathrm{softplus}(\cdot)+1$ to obtain Beta-distribution parameters and samples
+actions in $[0,1]^2$.
+
+\subsection{Training loop}
+
+Training follows Algorithm~\ref{alg:training}. Rollouts are accumulated across
+episodes until \hp{steps\_per\_} \hp{update} transitions are collected, then PPO
+performs multiple epochs of minibatch updates. For each rollout segment, a
+random training day and valid start time are sampled (unless sequential playback
+mode is enabled).
+
+\begin{lstlisting}[language=Python,caption={\textit{Training rollout loop (\texttt{run\_episode()})}}]
+def run_episode(agent, day, env, cfg, t0, T, norm_stats, 
+                levels, dyn_dim, device):
+    # Reset environment with data slice
+    sl_env = slice(t0, t0 + cfg.env.episode_len_events + 1)
+    state = env.reset(day["mid"][sl_env], 
+                      day["bidp"][sl_env, 0], 
+                      day["askp"][sl_env, 0])
+    
+    # Build LOB windows for entire episode (vectorized)
+    indices = [t0 + t for t in range(episode_len_actual)]
+    lob_tensor_batch, dyn_tensor_batch = build_lob_windows_batch(
+        day, indices, levels, T, norm_stats, device
+    )
+    
+    for t in range(episode_len_actual):
+        lob_seq = lob_tensor_batch[t:t+1]
+        time_left = (episode_len_actual - t) / episode_len_actual
+        agent_state = torch.tensor([[inv_cur, time_left]], 
+                                   dtype=torch.float32, device=device)
+        
+        # Sample action
+        a, log_prob, V = agent.act({
+            'lob_seq': lob_seq,
+            'agent_state': agent_state,
+            'dyn': dyn_vec
+        })
+        
+        # Execute in environment
+        state, r, done, info = env.step(a.cpu().numpy())
+        
+        # Store in buffers for PPO update
+        # ...
+\end{lstlisting}
+
+
+\begin{algorithm}[H]
+\caption{Market making agent training}
+\label{alg:training}
+\begin{algorithmic}[1]
+\STATE Initialize model $\theta$, environment $env$, PPO agent $agent$
+\STATE Fit normalization statistics on training data
+\STATE Episode accumulator $\mathcal{A} \leftarrow \emptyset$, step counter $n \leftarrow 0$
+\FOR{iteration $k = 1$ to $N_{\text{updates}}$}
+    \STATE Sample training day $d$ and valid start $t_0$; reset $env$ on $d[t_0:t_0+T_{\text{ep}}+1]$
+    \STATE Collect one episode rollout $\mathcal{E}_k = \{(s_t,a_t,\log\pi_{\mathrm{old}},V_t,r_t)\}_{t=0}^{T_k-1}$
+    \STATE $(\hat{A}_t,\hat{R}_t) \leftarrow \mathrm{GAE}(\mathcal{E}_k)$ on episode $\mathcal{E}_k$ only; bootstrap $V_{T_k}$ if truncated
+    \STATE Append $\mathcal{E}_k$ with $(\hat{A}_t,\hat{R}_t)$ to $\mathcal{A}$; $n \leftarrow n + T_k$
+    \IF{$n \geq N_{\text{steps}}$ \textbf{(\hp{steps\_per\_update})}}
+        \STATE $\mathcal{B} \leftarrow \mathrm{concat}(\mathcal{A})$; PPO update on $\mathcal{B}$ for $N_{\text{epochs}}$ epochs
+        \STATE $\mathcal{A} \leftarrow \emptyset$, $n \leftarrow 0$
+    \ENDIF
+    \STATE Log metrics; run validation every $K$ iterations
+\ENDFOR
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Evaluation metrics}
+
+We track multiple performance metrics:
+
+\begin{table}[h]
+\centering
+\label{tab:evaluation_metrics}
+\renewcommand{\arraystretch}{1.12}
+\setlength{\tabcolsep}{6pt}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.24\textwidth} X}
+\toprule
+\textbf{Metric} & \textbf{Definition} \\
+\midrule
+\textbf{PNL} & Final portfolio value: $C_T + I_T \cdot m_T$ \\
+
+\textbf{ND\_PNL} & Normalized PNL by average spread: $\text{PNL} / \bar{s}$ \\
+
+\textbf{PNL/MAP} & Profit per unit of mean absolute position: $\text{PNL} / \overline{|I|}$ \\
+
+\textbf{Profit Ratio} & PNL per unit of gross trading volume: $\text{PNL} / V_{\text{gross}}$ \\
+
+\textbf{Inventory} & Mean, standard deviation, and maximum absolute inventory \\
+
+\textbf{Trade Statistics} & Total number of trades and buy/sell counts \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+
+\pagebreak
+\section{Monitoring dashboard}
+
+To support experiment monitoring and strategy comparison, we built a web-based
+dashboard that visualizes market data, training progress, and baseline
+backtests in realtime.
+
+\subsection{Architecture}
+
+The dashboard follows a three-layer design:
+
+\begin{enumerate}[leftmargin=1.4em,itemsep=0.4em]
+    \item \textbf{Training stream.} When \hp{env.dashboard\_enabled=true},
+    \texttt{MMEnv} writes JSONL events (\texttt{episode\_start}, \texttt{step})
+    to \texttt{.dashboard/events.jsonl}, including mid price, agent quotes,
+    executed trades, inventory, reward decomposition, and fill statistics.
+    \item \textbf{API server.} \texttt{dashboard\_server.py} exposes a REST API
+    on port~8765: \texttt{/api/snapshot} for the latest training state,
+    \texttt{/api/market-ohlc} and \texttt{/api/market-midprice} for historical
+    market context, and \texttt{/api/backtest/*} for launching and retrieving
+    baseline runs.
+    \item \textbf{Frontend.} A React + Vite application
+    (\texttt{dashboard-ui/}) polls the API every ${\approx}900$~ms and renders
+    draggable chart panels with Recharts and Lightweight Charts.
+\end{enumerate}
+
+During development, the UI runs at \texttt{http://127.0.0.1:5173} with API
+requests proxied to the Python server. The built frontend can also be served
+statically from the same port via \texttt{--static-dir dashboard-ui/dist}.
+
+\subsection{Live Dashboard page}
+
+The Live Dashboard has two tabs:
+
+\begin{itemize}
+    \item \textbf{Data view} --- exchange OHLC candles at selectable intervals
+    (1s to 3h), a synchronized mid-price timeline, and summary statistics for
+    the selected trading day.
+\end{itemize}
+
+Panels use a responsive grid layout; layout and theme preferences are persisted
+in browser local storage. Three color themes (dark, neutral, light) are
+available.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=1.0\textwidth]{figures/gui_data_view_2.png}
+\caption{\textit{Dashboard data view: Mid-price timeline for the Si futures training day}}
+\label{fig:gui_data_view_1}
+\end{figure}
+
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=1.0\textwidth]{figures/gui_data_view_1.png}
+\caption{\textit{Dashboard data view: OHLC candles for the Si futures training day}}
+\label{fig:gui_data_view_1}
+\end{figure}
+
+
+\newpage
+
+\begin{itemize}
+    \item \textbf{Training view} --- cumulative and per-episode P\&L,
+    inventory, reward components, agent vs.\ market spread, fill ratio, and
+    execution markers overlaid on the price series.
+\end{itemize}
+
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=1.0\textwidth]{figures/gui_training_view_1.png}
+\caption{\textit{Dashboard training view: P\&L, inventory, reward during live training}}
+\label{fig:gui_training_view_1}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=1.0\textwidth]{figures/gui_training_view_2.png}
+\caption{\textit{Dashboard training view: policy health}}
+\label{fig:gui_training_view_2}
+\end{figure}
+
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=1.0\textwidth]{figures/gui_training_view_3.png}
+\caption{\textit{Dashboard training view: per-eposide PnL during training and reward decomposition}}
+\label{fig:gui_training_view_3}
+\end{figure}
+
+
+
+\subsection{Baseline Backtest page}
+
+The second page runs rule-based strategies (Simple Fixed, Stoikov,
+Avellaneda--Stoikov) directly from the UI. The user selects a strategy,
+configures parameter grids, and launches backtests on the test split. Progress
+is streamed to the browser; upon completion, P\&L distribution plots and trade
+CSVs are displayed inline.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=1.0\textwidth]{figures/gui_backtest.png}
+\caption{\textit{Baseline backtest page: parameter configuration}}
+\label{fig:gui_backtest}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=1.0\textwidth]{figures/gui_backtest_1.png}
+\caption{\textit{Baseline backtest page: P\&L distribution results}}
+\label{fig:gui_backtest_1}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=1.0\textwidth]{figures/gui_backtest_2.png}
+\caption{\textit{Baseline backtest page: backtest completed}}
+\label{fig:gui_backtest_2}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=1.0\textwidth]{figures/gui_data_view_3.png}
+\caption{\textit{Example of MM's executions}}
+\label{fig:gui_data_view_3}
+\end{figure}
+
+\newpage
+\section{Experimental setup}
+
+
+
+\subsection{Hyperparameters}
+
+\begin{table}[H]
+\centering
+\tighttable
+\begin{tabularx}{\linewidth}{@{}lL@{}}
+\toprule
+\textbf{Model architecture} & \\
+\midrule
+LOB window size & $T = 20$ events \\
+Order book levels & $L = 10$ \\
+Hidden dimension & $d_h = 48$ \\
+Attention heads & $H = 2$ \\
+Attention dimension & $d_{\text{attn}} = 256$ \\
+Dropout & $p = 0.05$ \\
+\midrule
+\textbf{PPO hyperparameters} & \\
+\midrule
+Learning rate & $\alpha = 5 \times 10^{-4}$ (with decay) \\
+Discount factor & $\gamma = 0.99$ \\
+GAE lambda & $\lambda = 0.95$ \\
+Clip ratio & $\epsilon = 0.2$ \\
+Value coefficient & $c_v = 0.5$ \\
+Entropy coefficient & $c_e = 0.003$ \\
+Steps per update & $4096$ \\
+Epochs per update & $N_{\text{epochs}} = 8$ \\
+Minibatch size & $M = 256$ \\
+\midrule
+\textbf{Environment parameters} & \\
+\midrule
+Episode length & $T_{\text{episode}} = 3000$ events ($\approx 30$~s) \\
+Min trade unit & $u_{\min} = 1$ contract \\
+Max inventory & $I_{\max} = 10$ units \\
+Tick size & $\delta = 1$ RUB \\
+Max bias & $0.02\%$ of mid-price \\
+Max spread & $0.25\%$ of mid-price \\
+Min spread floor & $\max(2\,\delta,\, 1\,\text{bps}\cdot m_t)$ \\
+Quote latency & $\ell = 1$ event \\
+Inventory penalty & $\lambda_{\mathrm{inv}} = 0.0005$ \\
+Unrealized P\&L weight & $w_u = 0.5$ \\
+Transaction fees & $0.5$ bps \\
+\midrule
+\textbf{Dynamic features} & \\
+\midrule
+RV windows & $[50,\,200,\,1000]$ events \\
+RSI windows & $[50,\,200,\,1000]$ events \\
+OFI windows & $[50,\,200,\,1000]$ events \\
+OSI windows & $[50,\,200,\,1000]$ events \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\pagebreak
+\subsection{Training configuration}\\
+
+\begin{table}[h]
+\centering
+\tighttable
+\begin{tabularx}{\linewidth}{@{}lL@{}}
+\toprule
+\textbf{Setting} & \textbf{Value} \\
+\midrule
+Total updates & $N = 3000$ \\
+Validation frequency & every $20$ updates \\
+Early stopping patience & $50$ validations \\
+Random seed & $42$ \\
+Device & CUDA (CPU supported) \\
+Data loader batch size & $64$ (used for normalization fitting) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Dataset}
+
+We use high-frequency limit order book data for a single MOEX instrument:
+\textbf{Si USD/RUB front-month futures} (\texttt{Si-fut-curr}). Each CSV file
+contains roughly 1,5 million LOB snapshots for one trading day, with 10 levels
+of bid/ask prices and volumes, mid-price, trade direction, trade price, and
+trade size. The default train/validation/test split uses three consecutive
+sessions (May 16, 19, and 20, 2025). Episode windows are filtered to exclude
+segments with large timestamp gaps, mid-price jumps, or extended flat runs.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=1.0\textwidth]{figures/data_sample.png}
+\caption{\textit{Example of train dataset}}
+\label{fig:gui_backtest_2}
+\end{figure}
+
+
+\newpage
+\section{Comparison with baseline strategies}
+
+In this section we compare the trained DRL agent against several baselines on
+out-of-sample Si futures test days. Baseline parameters are defined in
+\texttt{config/train/train.yaml} under \texttt{baseline.strategies} and
+\texttt{baseline.cli\_sets}. Evaluation uses random episode sampling
+ unless \hp{baseline\_mode=sequential\_full\_test} (one full test day per run) is enabled.
+
+
+\subsection{Simple fixed policy}
+The simple fixed policy maintains constant bias and spread parameters throughout the episode:
+\begin{itemize}
+    \item \textbf{Bias}: Fixed offset $a_1 \in [0,1]$ mapped to $\text{\hp{max\_bias}} \cdot m_t$
+    \item \textbf{Spread}: Fixed offset $a_2 \in [0,1]$ mapped to $\text{\hp{max\_spread}} \cdot m_t$
+\end{itemize}
+We test multiple configurations with different bias and spread combinations, including a variant with random noise added to quotes.
+
+\begin{figure}[H]
+\centering
+
+\begin{subfigure}{0.48\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/fix_0_01.png}
+    \caption{\textit{bias=0.00, spread=0.10}}
+    \label{fig:fix_0_05}
+\end{subfigure}
+\hfill
+\begin{subfigure}{0.48\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/fix_0_05.png}
+    \caption{\textit{bias=0.00, spread=0.05, random=True}}
+    \label{fig:fix_0_01}
+\end{subfigure}
+
+\vspace{0.5em}
+
+\begin{subfigure}{0.48\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/fix_02_01.png}
+    \caption{\textit{bias=0.02, spread=0.1}}
+    \label{fig:fix_0_10}
+\end{subfigure}
+\hfill
+\begin{subfigure}{0.48\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/fix_0_05.png}
+    \caption{\textit{bias=0.00, spread=0.05, random=False}}
+    \label{fig:fix_0_15}
+\end{subfigure}
+
+\caption{\textit{PNL distributions for the simple fixed strategy under different parameters}}
+\label{fig:fixed_strategy_pnl_grid}
+\end{figure}
+
+\caption{\textit{PNL distributions for the simple fixed strategy}}
+\label{fig:fixed_strategy_pnl_compare}
+\end{figure}
+
+
+
+\vspace*{1.7em}
+\subsection{Stoikov policy}
+The Stoikov policy adjusts quotes based on current inventory:
+\begin{itemize}
+    \item \textbf{Bias}: Linearly adjusted based on inventory: $a_1 = \text{inv\_sensitivity} \cdot |I_t| \cdot \text{sign}(-I_t)$
+    \item \textbf{Spread}: Increases with inventory magnitude: $a_2 = \text{base\_spread} + \text{inv\_sensitivity} \cdot |I_t| \cdot (1 - \text{base\_spread})$
+\end{itemize}
+This strategy encourages inventory rebalancing by skewing quotes away from current positions.
+
+\begin{figure}[H]
+\centering
+
+\begin{subfigure}{0.9\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/stoikov_dist.png}
+    \caption{inv\_sensitivity=0.25, base\_spread=0.06}
+    \label{fig:stoikov_025_006}
+\end{subfigure}
+
+\vspace{0.6em}
+
+\begin{subfigure}{0.9\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/stoikov_08_01.png}
+    \caption{inv\_sensitivity=0.8, base\_spread=0.1}
+    \label{fig:stoikov_08_01}
+\end{subfigure}
+
+\caption{PNL distributions for the Stoikov strategy under different parameter settings}
+\label{fig:stoikov_compare}
+\end{figure}
+
+\newpage
+\subsection{Avellaneda--Stoikov policy}
+The Avellaneda--Stoikov baseline uses the symmetric closed-form quotes from the
+inventory-risk model: reservation shift $r_t - m_t = -q_t \gamma \sigma^2 \tau_t$
+and half-spread
+$\delta_t = \frac{1}{\gamma}\ln(1+\gamma/\kappa) + \frac{1}{2}\gamma\sigma^2\tau_t$,
+with $\tau_t$ the number of events until episode end.
+The implementation maps $|r_t-m_t|$ and $2\delta_t$ into $(a_1,a_2)\in[0,1]^2$ via
+\hp{max\_bias} and \hp{max\_spread} (Section~3.3).
+
+\begin{figure}[H]
+\centering
+
+\begin{subfigure}{0.9\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/av_stoikov_5.png}
+    \caption{\textit{$\gamma=0.35$, $\kappa=0.50$}}
+    \label{fig:avellaneda_stoikov_035_050}
+\end{subfigure}
+
+\vspace{0.6em}
+
+\begin{subfigure}{0.9\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figures/av_stoikov_7.png}
+    \caption{\textit{$\gamma=0.35$, $\kappa=0.70$}}
+    \label{fig:avellaneda_stoikov_2}
+\end{subfigure}
+
+\caption{\textit{PNL distributions for the Avellaneda--Stoikov strategy}}
+\label{fig:avellaneda_stoikov_compare}
+\end{figure}
+
+
+\newpage
+\section{Results \& Performance comparison}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.9\textwidth]{figures/results_2.png}
+\caption{\textit{Comparison of PNL distributions across different strategies}}
+\label{fig:results_2}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.9\textwidth]{figures/results_1.png}
+\caption{\textit{Comparison of cummulative PNL across different strategies}}
+\label{fig:results_1}
+\end{figure}
+
+\textbf{Quantitative analysis.} On 200 out-of-sample episodes across Si futures test days, the trained
+AttnLOB--PPO agent achieves the highest cumulative PNL among all compared
+strategies (${\approx}24$ vs.\ ${\approx}20$ for the best Simple Fixed variant
+and ${\approx}7$ for Stoikov).
+Its per-episode distribution is shifted upward: the median lies above zero and
+the upper tail reaches larger wins than the analytic baselines, while cumulative
+PNL grows more steadily than the noisy Simple Fixed policy with random quote
+perturbations.
+Relative to Avellaneda--Stoikov and tight-spread fixed policies---which
+concentrate mass at zero return---the learned agent trades more actively and
+extracts a clearer average edge.
+
+The same results expose clear weaknesses.
+Return variance remains high (std.\ on the order of the mean for several
+baselines, and substantial negative outliers down to ${\approx}-1.5$ for the
+trained model), so profitability is episodic rather than uniform.
+Also, performance is sensitive to the limited calendar window.
+Overall, the model looks promising on average cumulative PNL and upside skew,
+but it is not yet a robust replacement for tuned rule-based market makers when
+stability and tail control matter.
+
+\subsection{Hypothesis testing}
+
+To make the empirical evaluation more research-oriented, we test three
+hypotheses concerning profitability, inventory efficiency, and tail risk.
+All tests are implemented in \texttt{src/test\_hypotheses.py}; protocols differ
+by hypothesis because \texttt{pnl\_data.json} stores only per-episode P\&L, not
+\texttt{PNL/MAP} or Profit Ratio.
+
+The DRL policy is compared with the best-performing rule-based baseline under
+each metric.
+
+\begin{table}[H]
+\centering
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\textwidth}{p{1.6cm} p{2.0cm} p{2.4cm} p{3.6cm} X}
+\toprule
+\textbf{Hyp.} & \textbf{Metric} & \textbf{Protocol} & \textbf{Test result} & \textbf{Conclusion} \\
+\midrule
+
+H1 &
+Mean episode P\&L &
+Welch one-sided; independent episode draws per strategy (\texttt{pnl\_data.json}) &
+$\mu_{\mathrm{DRL}} = 0.2881$,
+$\max_b \mu_b = 0.1025$;
+$t=2.206$,
+$p=0.0141$ &
+Supported. The AttnLOB--PPO agent achieves significantly higher average P\&L
+than the best rule-based baseline at $\alpha=0.05$. \\
+
+\addlinespace[0.3em]
+
+H2 &
+PNL/MAP and Profit Ratio &
+Paired one-sided $t$-test on matched $(\text{day}, t_0)$;
+\texttt{--collect-h2} (default $N{=}50$ pairs); cached in \texttt{metrics\_data.json} &
+PNL/MAP:
+$Q_{\mathrm{DRL}}=0.000230$,
+$Q_b^{\max}=0.000537$;
+paired $p=0.8608$.
+Profit Ratio:
+$Q_{\mathrm{DRL}}=0.000004$,
+$Q_b^{\max}=0.000019$;
+paired $p=0.8836$ &
+Not supported. On the \emph{same} episodes, DRL does not beat the best baseline
+on inventory-adjusted efficiency ($p \gg 0.05$). \\
+
+\addlinespace[0.3em]
+
+H3 &
+Tail risk of DRL returns &
+DRL episode P\&L sample (\texttt{pnl\_data.json}); Jarque--Bera / kurtosis &
+Skewness $=2.729$,
+excess kurtosis $=10.485$,
+Jarque--Bera $p=6.31 \times 10^{-242}$,
+$\mathrm{VaR}_{5\%}=-0.8465$,
+$\mathrm{CVaR}_{5\%}=-1.2876$ &
+Supported. DRL episode returns are strongly non-normal and heavy-tailed,
+so positive average profitability is accompanied by material tail risk. \\
+
+\bottomrule
+\end{tabularx}
+\caption{\textit{Summary of hypothesis testing results}}
+\label{tab:hypothesis_tests}
+\end{table}
+
+The hypothesis tests provide a balanced interpretation of the results.
+H1 supports the main profitability claim: the trained AttnLOB--PPO policy
+achieves a higher average out-of-sample P\&L than the best rule-based
+baseline (independent backtest episodes).
+However, H2 is not supported under the \emph{paired} protocol: comparing
+\texttt{PNL/MAP} and Profit Ratio on identical $(\text{day}, t_0)$ with
+\texttt{test\_hypotheses.py --collect-h2} avoids confounding different random
+episode draws across strategies.
+This suggests that average P\&L gains are not mirrored in inventory-adjusted
+efficiency on matched sessions.
+Finally, H3 is supported: the Jarque--Bera test rejects normality, and the high
+excess kurtosis indicates heavy-tailed returns.
+
+\section{Abandoned approaches and negative results}
+\label{sec:abandoned}
+
+During development we tried several design choices that did not work reliably on
+MOEX Si futures data or blocked stable PPO training. This section documents
+those paths so later experiments do not repeat them.
+
+\subsection{Instrument and data choices}
+
+\begin{itemize}
+    \item \textbf{Cointegrated pair trading.} We initially planned a
+    multi-asset extension with spread-based quoting on cointegrated pairs.
+    Prototype code (\texttt{pair\_attn\_lob.py})
+    was scaffolded but never integrated into training; the active pipeline
+    remains single-instrument.
+    \item \textbf{Equity LOB (HYDR TQBR).} Early experiments used Gazprom
+    equity snapshots with tick size $0.1$~RUB and lot-based share counts.
+    Switching to Si futures required rescaling \hp{tick\_size}, episode length,
+    spread floors, and normalization because contract prices and touch width
+    differ materially from the equity setup.
+\end{itemize}
+
+\subsection{Execution and quoting mechanics}
+
+\begin{itemize}
+    \item \textbf{Instantaneous fills without latency.} Matching quotes on the
+    same tick they were submitted produced unrealistic fill rates and unstable
+    inventory dynamics. The current simulator applies
+    \hp{latency\_events=1} before quotes become active.
+    \item \textbf{Wide minimum spread floor ($\approx 4$~bps).} On Si, this
+    placed quotes far outside the touch; episodes produced almost no fills and
+    PPO collapsed to zero-reward behaviour. The floor was reduced to
+    \hp{min\_spread\_bps=1}.
+    \item \textbf{Short episodes ($\approx 800$ events).} Very short episodes of approximately 800 events produced too few fills. We therefore tested longer 8000-event episodes, but they slowed iteration and contributed to unstable PPO training. The final configuration uses 3000-event episodes as a compromise between fill frequency, computational cost, training stability.
+    \item \textbf{Legacy mid-side execution rule.} An earlier rule required bids
+    below mid and asks above mid with best-price competitiveness checks that
+    rarely triggered fills on Si. It was replaced by the latency-aware passive
+    maker model with VWAP, best-level, and trade-price crosses
+    (Section~\ref{sec:trade_execution}).
+\end{itemize}
+
+\subsection{Reward shaping and policy parameterization}
+
+\begin{itemize}
+    \item \textbf{Over-engineered reward shaping.} Guo et al.\ use a simple
+    damped portfolio-change term; we kept that core idea but then layered on
+    spread-usage bonuses, fill bonuses, and piecewise inventory penalties.
+    On Si the extra terms diluted the P\&L signal and made PPO harder to tune,
+    so the current reward was simplified to realized P\&L, weighted unrealized
+    change, and smooth exposure/idle penalties.
+    \item \textbf{\hp{reward\_scale=1000}.} Amplifying returns blew up the value
+    head MSE; critic loss dominated and the policy barely moved. Scaling was
+    reset to \hp{reward\_scale=1.0}.
+    \item \textbf{Gaussian policy on Tanh outputs.} Unbounded Gaussian noise
+    required clipping and produced invalid actions near boundaries. We switched
+    to a Beta policy with native support on $[0,1]^2$.
+    \item \textbf{\hp{allow\_no\_quote} / \hp{allow\_deep\_quotes}.} Allowing
+    the agent to abstain or quote very deep created a local optimum of ``never
+    trade'' with zero reward. Both options are disabled during initial training.
+    \item \textbf{Risk-adjusted / time-discounted P\&L.} Exponential holding-time
+    discounting and legacy risk curves were kept behind flags but disabled by
+    default; direct FIFO P\&L was easier to interpret and debug.
+    \item \textbf{Extreme \hp{unrealized\_pnl\_weight}.} At $1.0$ the mark-to-
+    market noise dominated step rewards; at $0.3$ inventory risk was under-
+    signaled. The compromise $w_u=0.5$ is used in the current configuration.
+\end{itemize}
+
+\subsection{Training procedure}
+
+\begin{itemize}
+    \item \textbf{Sequential episode sampling for training.} We initially used
+    random day/start sampling (\hp{sample\_mode=random}) to expose PPO to
+    diverse sessions, but abandoned it in favour of sequential mode
+    (\hp{sample\_mode=sequential}): training days are walked in order, one
+    contiguous \hp{episode\_len\_events} chunk after another.
+    This gives stable, replayable rollouts for debugging and dashboard
+    monitoring, and ensures each file is covered end-to-end rather than
+    sampled sparsely at random offsets.
+    \item \textbf{Early training plateau (May 26).} CometML logs from a
+    full \hp{episode\_len\_events=} \hp{8000} run showed policy means
+    (\hp{a1\_mean}, \hp{a2\_mean}) and \hp{avg\_spread\_bps} flattening after
+    ${\approx}100$ updates while \hp{cumulative\_pnl} stayed near zero. The
+    agent converged to a local optimum: moderate-wide spread (${\approx}7$~bps,
+    $a_2{\approx}0.27$), few passive fills, and weak reward signal. Two
+    contributing factors were identified: (i)~LR decay was calibrated for
+    ${\approx}25$ SGD steps per update but each 8000-step episode produced
+    ${\approx}256$ steps, collapsing the learning rate within the first
+    ${\approx}100$ episodes; (ii)~per-step Comet figure logging on every update
+    added heavy overhead without reliable display (\texttt{log\_figure} did not
+    surface consistently in the UI). Mitigations now in place: slower LR decay
+    (\hp{lr\_decay\_steps=25000}), shorter episodes for faster iteration
+    (\hp{episode\_len\_events=} \hp{3000}), figure logging every 10 steps via
+    \texttt{log\_image}, and additional PPO diagnostics
+    (\hp{pi\_loss}, \hp{v\_loss}, \hp{entropy}, \hp{approx\_kl},
+    \hp{clip\_fraction}, \hp{learning\_rate}, per-episode reward statistics).
+    \item \textbf{Stable DRL agent on Si (ongoing).} Despite the fixes above,
+    end-to-end PPO training on Si futures remains challenging: fill sparsity,
+    inventory drift, and critic variance still limit consistent out-of-sample
+    improvement relative to tuned baselines. This motivates continued work on
+    reward calibration, fill bonuses, and longer evaluation horizons (see
+    ``Planned work'' below).
+
+\end{itemize}
+
+\section{Limitations}
+The empirical evaluation is limited to several Si futures sessions. Therefore, the results should be interpreted as evidence from a restricted market sample rather than as a universal claim about DRL market making.
+
+The learned policy achieves strong average cumulative P\&L, but it does not uniformly dominate rule-based strategies under downside-risk metrics. Some market regimes may favor conservative fixed-spread policies, especially when the DRL agent accumulates inventory before adverse price moves.
+
+The simulator also simplifies several aspects of real exchange execution, including queue position, order cancellations, and the full latency structure of the matching engine. As a result, the reported P\&L should be treated as simulated strategy performance rather than direct evidence of production profitability.
+
+Finally, the Python environment limits the scale of long-horizon backtesting. A single Si trading day contains approximately 1.5 million LOB snapshots, which makes repeated large-scale rollouts computationally expensive.
+
+
+
+\section{Future work}
+
+Future work should extend the evaluation to a longer calendar period. A natural next step is to move the environment stepping, FIFO
+accounting, and fill simulation to C++ and keep only the neural policy in
+Python. This would make it possible to test the strategy on many full trading
+days and reduce the computational bottleneck of the current Python simulator, as now the training on one single day takes up to 20 hours on 1 GPU.
+
+Another direction is to improve risk control by adding drawdown-aware or
+CVaR-aware reward terms. The current policy improves average profitability but
+still exhibits heavy left-tail risk. Additional ablation studies should also
+test the separate contributions of dynamic features, latency modeling, reward
+shaping, and the attention-based LOB encoder.
+
+\section{Conclusion}
+
+This report studied the use of deep reinforcement learning for algorithmic market making on high-frequency MOEX Si USD/RUB futures data. The project implemented an AttnLOB--PPO agent, a latency-aware market-making simulator, rolling microstructure features, inventory-aware reward shaping, and a dashboard for training and baseline backtesting.
+
+The empirical comparison shows that the learned policy can achieve higher average and cumulative simulated P\&L than several rule-based baselines under the considered evaluation setting. This supports the profitability motivation behind using limit order book representations and reinforcement learning for adaptive quoting. At the same time, the results also show that average profitability is not sufficient for robust market making: the trained policy still exhibits high variance and negative tail events.
+
+The hypothesis-based analysis therefore leads to a balanced conclusion. The DRL agent is promising as a research prototype and demonstrates the value of combining LOB features with inventory-aware policy learning. However, the model is not yet a robust production-ready market maker. Broader backtesting, stronger downside-risk control, and more realistic execution engine are required before stronger claims about real-market performance can be made.
+
+
+
+\newpage
+\section{Documentation of LLM usage}
+\label{sec:llm_usage}
+
+Large language models (LLMs) were used as coding and writing assistants during
+this project. This section records where and how they were
+applied, and what remained under direct human authorship. The tool was
+\textbf{Cursor} (IDE with integrated AI agents; models from the Claude and
+GPT families).
+
+\subsection{Scope and purpose}
+
+The LLM acted as an interactive pair-programming and editing assistant, not as
+the primary author of the research. Typical interactions were short, task-specific
+prompts: debug a training plateau, refactor a dashboard component, tighten a
+LaTeX paragraph, or explain a formula already present in the codebase.
+All generated text and code was reviewed, edited, and tested by the author before
+inclusion in the repository or this report.
+
+\subsection{Areas of application}
+
+Table below summarizes the main use categories. Prompts were
+usually written in Russian; report output was produced in English to match the
+document language.
+
+\begin{table}[H]
+\centering
+\label{tab:llm_usage}
+\renewcommand{\arraystretch}{1.15}
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{@{} M{3.2cm} M{10.5cm} @{}}
+\toprule
+\textbf{Area} & \textbf{LLM-assisted tasks} \\
+\midrule
+Software engineering &
+Refactoring the Hydra-configured pipeline; dashboard UI (React layout
+persistence, market-timeline charts, backtest panel); CometML logging fixes;
+PPO hyperparameter and episode-length adjustments; latency-aware fill logic
+and reward shaping in \texttt{mm\_env.py}. \\
+\addlinespace[0.2em]
+Debugging &
+Diagnosing PPO training plateaus (learning-rate decay vs.\ rollout length,
+sparse fills); reconciling report descriptions with \texttt{src/} behaviour;
+fixing dashboard/API integration errors. \\
+\addlinespace[0.2em]
+Report writing &
+LaTeX structure and captions; condensing verbose blocks (e.g.\ rollout
+collection, GAE); adding formulas for microstructure features and execution
+rules; drafting the quantitative results paragraph and ``Abandoned approaches''
+subsection from author-provided notes and screenshots. \\
+\addlinespace[0.2em]
+Conceptual support &
+Plain-language explanations of RL notation ($V_t$, $r_t$, GAE bootstrapping,
+Beta policy heads, VWAP crosses) to inform report wording; the author verified
+each explanation against the implementation. \\
+\bottomrule
+\end{tabular}
+\caption{\textit{Summary of LLM-assisted work by category}}
+\end{table}
+
+
+\subsection{Limitations of LLM assistance}
+
+The assistant occasionally proposed changes that were technically plausible but
+wrong for this project: incorrect default hyperparameters, report text that
+did not match the simulator, or overly complex reward terms that had already
+been abandoned (Section~\ref{sec:abandoned}). Such suggestions were rejected
+after review. LLMs were \emph{not} used to generate synthetic market data,
+fabricate experimental numbers, or write the literature review beyond standard
+citation formatting help.
+
+
+
+
+\begin{thebibliography}{99}
+
+\bibitem{avellaneda2008high}
+Avellaneda, M., \& Stoikov, S. (2008). High-frequency trading in a limit order market. \textit{Quantitative Finance}, 8(3), 217-224.
+
+\bibitem{guo2023market}
+Hong Guo, Jianwu Lin, Fanlin Huang (2023). Market Making with Deep Reinforcement Learning from Limit Order Books. \textit{2023 International Joint Conference on Neural Networks}.
+
+\bibitem{guilbaud2013optimal}
+Guilbaud, F., \& Pham, H. (2013). Optimal high-frequency trading with limit and market orders. \textit{Quantitative Finance}, 13(1), 79-94.
+
+\bibitem{cartea2015algorithmic}
+Cartea, Á., Jaimungal, S., \& Penalva, J. (2015). \textit{Algorithmic and high-frequency trading}. Cambridge University Press.
+
+\bibitem{gao2020deep}
+Gao, Y., et al. (2020). Deep reinforcement learning for market making. \textit{Proceedings of the 19th International Conference on Autonomous Agents and MultiAgent Systems}.
+
+\bibitem{jiang2017deep}
+Jiang, Z., Xu, D., \& Liang, J. (2017). A deep reinforcement learning framework for the financial portfolio management problem. \textit{arXiv preprint arXiv:1706.10059}.
+
+\bibitem{sadighian2019extending}
+Sadighian, J. (2019). Extending deep reinforcement learning frameworks for cryptocurrency trading. \textit{Proceedings of the 2019 International Conference on Machine Learning}.
+
+\bibitem{tsantekidis2017using}
+Tsantekidis, A., et al. (2017). Using deep learning to detect price change indications in stock markets. \textit{2017 25th European Signal Processing Conference (EUSIPCO)}.
+
+\bibitem{zhang2019deep}
+Zhang, J., et al. (2019). Deep reinforcement learning for trading. \textit{The Journal of Financial Data Science}, 1(2), 25-40.
+
+\bibitem{tsantekidis2020using}
+Tsantekidis, A., et al. (2020). Using deep learning for price prediction by exploiting stationary limit order book features. \textit{Applied Soft Computing}, 93, 106401.
+
+\bibitem{schulman2017proximal}
+Schulman, J., et al. (2017). Proximal policy optimization algorithms. \textit{arXiv preprint arXiv:1707.06347}.
+
+
+
+\end{thebibliography}
+
+\end{document}
+

@@ -1,10 +1,19 @@
 import os
 import csv
+import json
+import random
+import tempfile
+import textwrap
 import warnings
+os.environ.setdefault("MPLBACKEND", "Agg")
+os.environ.setdefault("MPLCONFIGDIR", os.path.join(tempfile.gettempdir(), "mmrl-matplotlib-cache"))
 import numpy as np
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import seaborn as sns
 from pathlib import Path
+from itertools import product
 import hydra
 from omegaconf import DictConfig
 
@@ -12,18 +21,53 @@ warnings.filterwarnings('ignore')
 os.environ['PYTHONWARNINGS'] = 'ignore'
 np.seterr(all='ignore')
 
-from utils.seed import set_seed
+PNL_DISPLAY_SCALE = 1000.0
+
 from data.parser_csv import parse_split
 from utils.dyn_features import stack_dynamic
+from utils.normalization import (
+    apply_znorm,
+    fit_lob_znorm_stats,
+    fit_znorm,
+    preprocess_lob_window,
+)
 from env.mm_env import MMEnv
 from baselines.simple_fixed import SimpleFixedPolicy
 from baselines.stoikov import StoikovPolicy
 from baselines.avellaneda_stoikov import AvellanedaStoikovPolicy
 
 
+def env_reset_kwargs(day, sl_env, vwap_levels=None):
+    """Construct kwargs for MMEnv.reset without importing the training stack."""
+    kwargs = dict(
+        mid=day["mid"][sl_env],
+        best_bid=day["bidp"][sl_env, 0],
+        best_ask=day["askp"][sl_env, 0],
+        trade_price=day["trade_price"][sl_env],
+        best_bid_vol=day["bidv"][sl_env, 0],
+        best_ask_vol=day["askv"][sl_env, 0],
+        data_ts=day["data_ts"][sl_env] if day.get("data_ts") is not None else None,
+    )
+    if vwap_levels is not None and vwap_levels > 0:
+        levels = int(vwap_levels)
+        kwargs["ask_prices"] = day["askp"][sl_env, :levels]
+        kwargs["ask_volumes"] = day["askv"][sl_env, :levels]
+        kwargs["bid_prices"] = day["bidp"][sl_env, :levels]
+        kwargs["bid_volumes"] = day["bidv"][sl_env, :levels]
+    if day.get("trade_size") is not None:
+        kwargs["trade_size"] = day["trade_size"][sl_env]
+    return kwargs
+
+
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+
+
 def _append_trade_rows(trade_log, executed_trades, timestamp):
     """Append trades as (timestamp, price, volume, direction +/-)."""
-    for side, price, volume in executed_trades:
+    for trade in executed_trades:
+        side, price, volume = trade[:3]
         direction = 1 if str(side).lower() == "buy" else -1
         trade_log.append((int(timestamp), float(price), float(volume), direction))
 
@@ -33,13 +77,35 @@ def _safe_strategy_name(name):
     return ''.join(c if c.isalnum() or c in ('_', '-') else '_' for c in safe_name)
 
 
+def _strategy_axis_label(name, width=28):
+    label = str(name)
+    if '(' not in label or not label.endswith(')'):
+        return '\n'.join(textwrap.wrap(label, width=width)[:3])
+
+    strategy_name, params = label.split('(', 1)
+    strategy_name = strategy_name.strip().replace('_', ' ')
+    params = params[:-1].replace(',', ', ')
+    name_line = ''.join(
+        f' {char}' if idx > 0 and char.isupper() and strategy_name[idx - 1].islower() else char
+        for idx, char in enumerate(strategy_name)
+    )
+    param_lines = textwrap.wrap(params, width=width)
+    return '\n'.join([name_line, *param_lines[:2]])
+
+
+def _apply_strategy_axis_labels(ax, labels):
+    ax.set_xticklabels([_strategy_axis_label(label) for label in labels], rotation=0, ha='center')
+    ax.tick_params(axis='x', labelsize=8, pad=8)
+
+
 def _update_realized_pnl_from_trades(executed_trades, long_lots, short_lots):
     """
     Update FIFO lots and return realized PnL from executed trades.
     Each lot: [price, volume].
     """
     realized = 0.0
-    for side, price, volume in executed_trades:
+    for trade in executed_trades:
+        side, price, volume = trade[:3]
         px = float(price)
         vol_left = float(volume)
         if vol_left <= 0:
@@ -47,7 +113,7 @@ def _update_realized_pnl_from_trades(executed_trades, long_lots, short_lots):
 
         side_l = str(side).lower()
         if side_l == "buy":
-            # First close existing shorts (buy to cover).
+            # buy: first close existing shorts (to cover).
             while vol_left > 0 and short_lots:
                 entry_px, entry_vol = short_lots[0]
                 close_vol = min(vol_left, entry_vol)
@@ -61,7 +127,7 @@ def _update_realized_pnl_from_trades(executed_trades, long_lots, short_lots):
             if vol_left > 0:
                 long_lots.append([px, vol_left])
         else:
-            # Sell: first close existing longs.
+            # sell: first close existing longs.
             while vol_left > 0 and long_lots:
                 entry_px, entry_vol = long_lots[0]
                 close_vol = min(vol_left, entry_vol)
@@ -91,6 +157,105 @@ def _liquidate_open_lots(last_mid_price, long_lots, short_lots):
     return realized
 
 
+def _fit_dyn_norm(days):
+    arrs = [day["dyn"] for day in days if day.get("dyn") is not None]
+    if not arrs:
+        return None
+    return fit_znorm(np.concatenate(arrs, axis=0))
+
+
+def _apply_dyn_norm(days, dyn_norm_stats):
+    if dyn_norm_stats is None or dyn_norm_stats[0] is None:
+        return
+    mean, std = dyn_norm_stats
+    for day in days:
+        if day.get("dyn") is not None:
+            day["dyn"] = apply_znorm(day["dyn"].astype(np.float32), mean, std).astype(np.float32)
+
+
+def _fit_lob_norm(train_days, cfg):
+    return fit_lob_znorm_stats(
+        train_days, int(cfg.data.levels), int(cfg.data.window_T),
+    )
+
+
+def _build_lob_window(day, idx, levels, T, norm_stats):
+    n = len(day["mid"])
+    start = idx - T + 1
+    if start < 0:
+        start = 0
+    end = start + T
+    if end > n:
+        end = n
+        start = end - T
+    sl = slice(start, end)
+    return preprocess_lob_window(
+        day["askp"][sl, :levels],
+        day["askv"][sl, :levels],
+        day["bidp"][sl, :levels],
+        day["bidv"][sl, :levels],
+        norm_stats,
+    )
+
+
+def _load_trained_agent(cfg, checkpoint_path, dyn_dim):
+    import torch
+    from agent.ppo import PPO
+    from model.attn_lob import AttnLOB
+
+    device_cfg = str(getattr(cfg.train, "device", "cpu"))
+    if device_cfg.startswith("cuda") and not torch.cuda.is_available():
+        device_cfg = "cpu"
+    device = torch.device(device_cfg)
+    model = AttnLOB(
+        cfg.data.window_T,
+        2 * cfg.data.levels + 2 * cfg.data.levels,
+        cfg.model.hid,
+        cfg.model.attn_heads,
+        cfg.model.attn_dim,
+        cfg.model.dropout,
+        True,
+        dyn_dim,
+    ).to(device)
+    agent = PPO(model, cfg.agent)
+
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    if isinstance(checkpoint, dict):
+        state_dict = (
+            checkpoint.get("model_state_dict")
+            or checkpoint.get("agent_state_dict")
+            or checkpoint.get("state_dict")
+        )
+    else:
+        state_dict = checkpoint
+    if state_dict is None:
+        state_dict = checkpoint
+    agent.model.load_state_dict(state_dict)
+    agent.model.eval()
+    return agent, device
+
+
+def _model_action(agent, day, idx, state, cfg, norm_stats, levels, T, device, episode_len_actual, local_t):
+    import torch
+
+    lob_window = _build_lob_window(day, idx, levels, T, norm_stats)
+    lob_seq = torch.tensor(lob_window.astype(np.float32), dtype=torch.float32, device=device).unsqueeze(0)
+
+    max_inv = max(float(cfg.env.max_inventory_units * cfg.env.min_trade_unit), 1e-8)
+    inv_now = float(state.get("inv", 0.0)) if isinstance(state, dict) else 0.0
+    inv_norm = float(np.clip(inv_now / max_inv, -1.0, 1.0))
+    time_left = max(0.0, (episode_len_actual - local_t) / max(episode_len_actual, 1))
+    agent_state = torch.tensor([[inv_norm, time_left]], dtype=torch.float32, device=device)
+
+    dyn_vec = None
+    if day.get("dyn") is not None:
+        dyn_arr = day["dyn"][idx]
+        dyn_vec = torch.tensor(dyn_arr.astype(np.float32), dtype=torch.float32, device=device).unsqueeze(0)
+
+    action, _, _ = agent.act(dict(lob_seq=lob_seq, agent_state=agent_state, dyn=dyn_vec), deterministic=True)
+    return np.array(action.squeeze(0).detach().cpu().tolist(), dtype=np.float32)
+
+
 def run_episode(policy, day, env, cfg, t0, T, trade_log=None):
     """Runs a single episode from t0."""
     n = len(day["mid"])
@@ -99,14 +264,8 @@ def run_episode(policy, day, env, cfg, t0, T, trade_log=None):
         return None
     
     sl_env = slice(t0, t0 + cfg.env.episode_len_events + 1)
-    state = env.reset(
-        day["mid"][sl_env],
-        day["bidp"][sl_env, 0],
-        day["askp"][sl_env, 0],
-        day["trade_price"][sl_env],
-        day["bidv"][sl_env, 0],
-        day["askv"][sl_env, 0],
-    )
+    vwap_levels = int(getattr(cfg.env, "vwap_levels", 5))
+    state = env.reset(**env_reset_kwargs(day, sl_env, vwap_levels=vwap_levels))
     
     episode_len_actual = min(cfg.env.episode_len_events, n - t0 - 1)
     if episode_len_actual <= 0:
@@ -127,7 +286,7 @@ def run_episode(policy, day, env, cfg, t0, T, trade_log=None):
     return pnl
 
 
-def run_strategy(policy, days, env, cfg, num_runs, T, seeds=None):
+def run_strategy(policy, days, env, cfg, num_runs, T, seeds=None, progress_callback=None):
     """
     Runs policy on test data with random episodes to collect PNL distribution.
     Uses maximum number of episodes with different seeds.
@@ -158,16 +317,24 @@ def run_strategy(policy, days, env, cfg, num_runs, T, seeds=None):
         day = np.random.choice(days)
         n = len(day["mid"])
         max_start = n - cfg.env.episode_len_events - 2
-        
+
         if max_start <= T:
             continue
-        
-        t0 = np.random.randint(T, max_start)
-        
+
+        valid_mask = day.get("valid_starts")
+        if valid_mask is not None and valid_mask[T : max_start + 1].any():
+            allowed = np.flatnonzero(valid_mask[T : max_start + 1]) + T
+            t0 = int(np.random.choice(allowed))
+        else:
+            t0 = np.random.randint(T, max_start)
+
         pnl = run_episode(policy, day, env, cfg, t0, T, trade_log=trades_log)
         
         if pnl is not None:
             pnl_list.append(pnl)
+
+        if progress_callback is not None:
+            progress_callback(1, f"Episode {run_idx + 1}/{num_runs}")
         
         if (run_idx + 1) % 10 == 0:
             print(f"{run_idx + 1}/{num_runs} ", end="", flush=True)
@@ -175,7 +342,7 @@ def run_strategy(policy, days, env, cfg, num_runs, T, seeds=None):
     return pnl_list, trades_log
 
 
-def run_strategy_sequential_full_test(policy, days, env, cfg, T):
+def run_strategy_sequential_full_test(policy, days, env, cfg, T, progress_callback=None):
     """
     Runs policy sequentially on the full test set (day-by-day) without sampling.
 
@@ -208,15 +375,8 @@ def run_strategy_sequential_full_test(policy, days, env, cfg, T):
             continue
 
         env.episode_len = series_len - 1
-
-        state = env.reset(
-            day["mid"][sl_env],
-            day["bidp"][sl_env, 0],
-            day["askp"][sl_env, 0],
-            day["trade_price"][sl_env],
-            day["bidv"][sl_env, 0],
-            day["askv"][sl_env, 0],
-        )
+        vwap_levels = int(getattr(cfg.env, "vwap_levels", 5))
+        state = env.reset(**env_reset_kwargs(day, sl_env, vwap_levels=vwap_levels))
 
         long_lots = []
         short_lots = []
@@ -257,9 +417,129 @@ def run_strategy_sequential_full_test(policy, days, env, cfg, T):
             inv_curve_points.append((global_point_idx, 0.0))
             global_point_idx += 1
         print(f"   Day {day_idx + 1}: done, pnl={pnl:.6f}")
+        if progress_callback is not None:
+            progress_callback(1, f"Day {day_idx + 1}/{len(days)}")
 
         cumulative_offset += pnl
         realized_cumulative_offset += day_realized_pnl / max(float(env.initial_price), 1.0)
+
+    env.episode_len = original_episode_len
+    return pnl_list, trades_log, pnl_curve_points, realized_curve_points, inv_curve_points
+
+
+def run_trained_model_random(agent, days, env, cfg, num_runs, T, norm_stats, levels, device, seeds=None, progress_callback=None):
+    pnl_list = []
+    trades_log = []
+    total_possible_episodes = 0
+    for day in days:
+        n = len(day["mid"])
+        max_start = n - cfg.env.episode_len_events - 2
+        if max_start > T:
+            total_possible_episodes += max_start - T
+    num_runs = min(num_runs, total_possible_episodes)
+
+    if seeds is None:
+        base_seed = cfg.train.seed if hasattr(cfg.train, "seed") else 42
+        seeds = [base_seed + i for i in range(num_runs)]
+
+    print(f"   Running trained model for {num_runs} episodes: ", end="", flush=True)
+    vwap_levels = int(getattr(cfg.env, "vwap_levels", 5))
+    for run_idx, seed in enumerate(seeds):
+        set_seed(seed)
+        day = np.random.choice(days)
+        n = len(day["mid"])
+        max_start = n - cfg.env.episode_len_events - 2
+        if max_start <= T:
+            continue
+        valid_mask = day.get("valid_starts")
+        if valid_mask is not None and valid_mask[T : max_start + 1].any():
+            allowed = np.flatnonzero(valid_mask[T : max_start + 1]) + T
+            t0 = int(np.random.choice(allowed))
+        else:
+            t0 = np.random.randint(T, max_start)
+        sl_env = slice(t0, t0 + cfg.env.episode_len_events + 1)
+        state = env.reset(**env_reset_kwargs(day, sl_env, vwap_levels=vwap_levels))
+        episode_len_actual = min(cfg.env.episode_len_events, n - t0 - 1)
+        if episode_len_actual <= 0:
+            continue
+
+        for local_t in range(episode_len_actual):
+            idx = t0 + local_t
+            action = _model_action(agent, day, idx, state, cfg, norm_stats, levels, T, device, episode_len_actual, local_t)
+            state, _reward, done, info = env.step(action)
+            _append_trade_rows(trades_log, info.get("executed_trades", []), idx)
+            if done:
+                break
+
+        em = env.episode_metrics()
+        pnl_list.append(float(em.get("pnl", em["final_value"])))
+        if progress_callback is not None:
+            progress_callback(1, f"Trained model episode {run_idx + 1}/{num_runs}")
+        if (run_idx + 1) % 10 == 0:
+            print(f"{run_idx + 1}/{num_runs} ", end="", flush=True)
+    return pnl_list, trades_log
+
+
+def run_trained_model_sequential_full_test(agent, days, env, cfg, T, norm_stats, levels, device, progress_callback=None):
+    pnl_list = []
+    trades_log = []
+    pnl_curve_points = []
+    realized_curve_points = []
+    inv_curve_points = []
+    original_episode_len = env.episode_len
+    cumulative_offset = 0.0
+    realized_cumulative_offset = 0.0
+    global_point_idx = 0
+    vwap_levels = int(getattr(cfg.env, "vwap_levels", 5))
+
+    print(f"   Running trained model sequential full-test on {len(days)} day(s)")
+    for day_idx, day in enumerate(days):
+        n = len(day["mid"])
+        if n <= T + 1:
+            print(f"   Day {day_idx + 1}: skipped (too short)")
+            continue
+        t0 = T
+        sl_env = slice(t0, n)
+        series_len = n - t0
+        if series_len <= 1:
+            continue
+
+        env.episode_len = series_len - 1
+        state = env.reset(**env_reset_kwargs(day, sl_env, vwap_levels=vwap_levels))
+        long_lots = []
+        short_lots = []
+        day_realized_pnl = 0.0
+        last_info = None
+
+        for local_t in range(series_len - 1):
+            idx = t0 + local_t
+            action = _model_action(agent, day, idx, state, cfg, norm_stats, levels, T, device, series_len - 1, local_t)
+            state, _reward, done, info = env.step(action)
+            last_info = info
+            executed_trades = info.get("executed_trades", [])
+            _append_trade_rows(trades_log, executed_trades, idx)
+            day_realized_pnl += _update_realized_pnl_from_trades(executed_trades, long_lots, short_lots)
+
+            pnl_norm = float(info["pnl"]) / max(float(env.initial_price), 1.0)
+            realized_norm = day_realized_pnl / max(float(env.initial_price), 1.0)
+            inv_now = float(state.get("inv", 0.0)) if isinstance(state, dict) else 0.0
+            pnl_curve_points.append((global_point_idx, cumulative_offset + pnl_norm))
+            realized_curve_points.append((global_point_idx, realized_cumulative_offset + realized_norm))
+            inv_curve_points.append((global_point_idx, inv_now))
+            global_point_idx += 1
+            if done:
+                break
+
+        em = env.episode_metrics()
+        pnl = float(em.get("pnl", em["final_value"]))
+        pnl_list.append(pnl)
+        if last_info is not None:
+            day_realized_pnl += _liquidate_open_lots(float(last_info.get("mid_price", 0.0)), long_lots, short_lots)
+        cumulative_offset += pnl
+        realized_cumulative_offset += day_realized_pnl / max(float(env.initial_price), 1.0)
+        print(f"   Day {day_idx + 1}: done, pnl={pnl:.6f}")
+        if progress_callback is not None:
+            progress_callback(1, f"Trained model day {day_idx + 1}/{len(days)}")
 
     env.episode_len = original_episode_len
     return pnl_list, trades_log, pnl_curve_points, realized_curve_points, inv_curve_points
@@ -271,8 +551,12 @@ def plot_distributions(
     cumulative_series_by_strategy=None,
     realized_series_by_strategy=None,
     inventory_series_by_strategy=None,
+    image_format="png",
 ):
     os.makedirs(output_dir, exist_ok=True)
+    image_ext = str(image_format or "png").lstrip(".").lower()
+    if image_ext == "jpeg":
+        image_ext = "jpg"
     
     sns.set_style("whitegrid")
     plt.rcParams['figure.figsize'] = (12, 8)
@@ -303,9 +587,9 @@ def plot_distributions(
             
             safe_name = _safe_strategy_name(name)
             plt.tight_layout()
-            plt.savefig(os.path.join(output_dir, f'histogram_{safe_name}.png'), dpi=300, bbox_inches='tight')
+            plt.savefig(os.path.join(output_dir, f'histogram_{safe_name}.{image_ext}'), dpi=300, bbox_inches='tight')
             plt.close()
-            print(f"  Saved individual histogram: histogram_{safe_name}.png")
+            print(f"  Saved individual histogram: histogram_{safe_name}.{image_ext}")
     
     # histogram comparison ----------------------------------------------------------
     fig, ax = plt.subplots(figsize=(12, 6))
@@ -318,7 +602,7 @@ def plot_distributions(
     ax.legend()
     ax.grid(True, alpha=0.3)
     plt.tight_layout()
-    plt.savefig(os.path.join(output_dir, 'pnl_distributions_histogram_comparison.png'), dpi=300, bbox_inches='tight')
+    plt.savefig(os.path.join(output_dir, f'pnl_distributions_histogram_comparison.{image_ext}'), dpi=300, bbox_inches='tight')
     plt.close()
     
     # KDE comparison --------------------------------------------------------------
@@ -332,7 +616,7 @@ def plot_distributions(
     ax.legend()
     ax.grid(True, alpha=0.3)
     plt.tight_layout()
-    plt.savefig(os.path.join(output_dir, 'pnl_distributions_kde.png'), dpi=300, bbox_inches='tight')
+    plt.savefig(os.path.join(output_dir, f'pnl_distributions_kde.{image_ext}'), dpi=300, bbox_inches='tight')
     plt.close()
     
     # box plot comparison ---------------------------------------------------------
@@ -352,9 +636,9 @@ def plot_distributions(
         ax.set_ylabel('PNL', fontsize=12)
         ax.set_title('Box plot of returns by strategy', fontsize=14, fontweight='bold')
         ax.grid(True, alpha=0.3, axis='y')
-        plt.xticks(rotation=45, ha='right')
+        _apply_strategy_axis_labels(ax, labels_for_box)
         plt.tight_layout()
-        plt.savefig(os.path.join(output_dir, 'pnl_distributions_boxplot.png'), dpi=300, bbox_inches='tight')
+        plt.savefig(os.path.join(output_dir, f'pnl_distributions_boxplot.{image_ext}'), dpi=300, bbox_inches='tight')
         plt.close()
     
     # violin plot ----------------------------------------------------------------
@@ -369,12 +653,12 @@ def plot_distributions(
     if data_for_violin:
         parts = ax.violinplot(data_for_violin, positions=range(len(labels_for_violin)), showmeans=True)
         ax.set_xticks(range(len(labels_for_violin)))
-        ax.set_xticklabels(labels_for_violin, rotation=45, ha='right')
+        _apply_strategy_axis_labels(ax, labels_for_violin)
         ax.set_ylabel('PNL', fontsize=12)
         ax.set_title('Violin plot of returns by strategy', fontsize=14, fontweight='bold')
         ax.grid(True, alpha=0.3, axis='y')
         plt.tight_layout()
-        plt.savefig(os.path.join(output_dir, 'pnl_distributions_violin.png'), dpi=300, bbox_inches='tight')
+        plt.savefig(os.path.join(output_dir, f'pnl_distributions_violin.{image_ext}'), dpi=300, bbox_inches='tight')
         plt.close()
 
     # cumulative pnl (individual) --------------------------------------------------
@@ -436,9 +720,9 @@ def plot_distributions(
                 ax.set_xlabel('Point index' if cumulative_series_by_strategy is not None else 'Episode index', fontsize=12)
 
             plt.tight_layout()
-            plt.savefig(os.path.join(output_dir, f'cumulative_pnl_{safe_name}.png'), dpi=300, bbox_inches='tight')
+            plt.savefig(os.path.join(output_dir, f'cumulative_pnl_{safe_name}.{image_ext}'), dpi=300, bbox_inches='tight')
             plt.close()
-            print(f"  Saved individual cumulative plot: cumulative_pnl_{safe_name}.png")
+            print(f"  Saved individual cumulative plot: cumulative_pnl_{safe_name}.{image_ext}")
 
     # cumulative pnl comparison -----------------------------------------------------
     fig, ax = plt.subplots(figsize=(12, 6))
@@ -462,7 +746,7 @@ def plot_distributions(
             # else: in sequential mode but a strategy has no series -> skip
 
     if not plotted_any_series and cumulative_series_by_strategy is not None:
-        # Fallback: at least show the old episode-index cumulative plots.
+        #fallback
         for name, pnl_list in results_dict.items():
             if len(pnl_list) > 0:
                 cumulative = np.cumsum(np.asarray(pnl_list, dtype=np.float64))
@@ -483,7 +767,7 @@ def plot_distributions(
         ax.legend()
         ax.grid(True, alpha=0.3)
         plt.tight_layout()
-        plt.savefig(os.path.join(output_dir, 'cumulative_pnl_comparison.png'), dpi=300, bbox_inches='tight')
+        plt.savefig(os.path.join(output_dir, f'cumulative_pnl_comparison.{image_ext}'), dpi=300, bbox_inches='tight')
         plt.close()
     
     # statistics summary ----------------------------------------------------------
@@ -526,6 +810,460 @@ def plot_distributions(
     print(f"\nAll plots saved to: {output_dir}")
 
 
+BASELINE_STRATEGY_META = [
+    {
+        "id": "simple_fixed",
+        "label": "Simple Fixed",
+        "params": {
+            "bias_offset": [0.0, 0.05],
+            "spread_offset": [0.02, 0.05],
+        },
+    },
+    {
+        "id": "simple_random",
+        "label": "Simple Fixed + Random Quote",
+        "params": {
+            "bias_offset": [0.05],
+            "spread_offset": [0.05],
+            "random_scale": [0.03],
+        },
+    },
+    {
+        "id": "stoikov",
+        "label": "Stoikov",
+        "params": {
+            "inv_sensitivity": [0.25],
+            "base_spread": [0.06],
+        },
+    },
+    {
+        "id": "avellaneda_stoikov",
+        "label": "Avellaneda-Stoikov",
+        "params": {
+            "gamma": [0.35],
+            "kappa": [0.5],
+            "sigma": [0.01],
+        },
+    },
+]
+
+
+def _baseline_meta_from_cfg(cfg):
+    """Load GUI baseline grids from Hydra config (config/train/train.yaml)."""
+    baseline_cfg = getattr(cfg.train, "baseline", None)
+    if baseline_cfg is None or not getattr(baseline_cfg, "strategies", None):
+        return BASELINE_STRATEGY_META
+    meta = []
+    for strategy_id, entry in baseline_cfg.strategies.items():
+        params = entry.get("params", {})
+        meta.append({
+            "id": strategy_id,
+            "label": entry.get("label", strategy_id),
+            "params": {k: list(v) if hasattr(v, "__iter__") and not isinstance(v, str) else v
+                       for k, v in params.items()},
+        })
+    return meta
+
+
+def _instantiate_baseline_strategy(strategy_id, params, cfg):
+    if strategy_id == "simple_fixed":
+        return SimpleFixedPolicy(
+            bias_offset=float(params.get("bias_offset", 0.05)),
+            spread_offset=float(params.get("spread_offset", 0.05)),
+        )
+    if strategy_id == "simple_random":
+        return SimpleFixedPolicy(
+            bias_offset=float(params.get("bias_offset", 0.05)),
+            spread_offset=float(params.get("spread_offset", 0.05)),
+            random_quote=True,
+            random_scale=float(params.get("random_scale", 0.03)),
+        )
+    if strategy_id == "stoikov":
+        return StoikovPolicy(
+            inv_sensitivity=float(params.get("inv_sensitivity", 0.25)),
+            base_spread=float(params.get("base_spread", 0.06)),
+            max_inv_units=cfg.env.max_inventory_units,
+        )
+    if strategy_id == "avellaneda_stoikov":
+        return AvellanedaStoikovPolicy(
+            gamma=float(params.get("gamma", 0.35)),
+            kappa=float(params.get("kappa", 0.5)),
+            sigma=float(params.get("sigma", 0.01)),
+        )
+    raise ValueError(f"Unknown baseline strategy id: {strategy_id}")
+
+
+def _cli_strategies_from_cfg(cfg):
+    """Representative baseline set for CLI histogram runs."""
+    baseline_cfg = getattr(cfg.train, "baseline", None)
+    cli_sets = getattr(baseline_cfg, "cli_sets", None) if baseline_cfg else None
+    if not cli_sets:
+        return [
+            SimpleFixedPolicy(bias_offset=0.05, spread_offset=0.05),
+            SimpleFixedPolicy(bias_offset=0.0, spread_offset=0.02),
+            StoikovPolicy(inv_sensitivity=0.25, base_spread=0.06, max_inv_units=cfg.env.max_inventory_units),
+            AvellanedaStoikovPolicy(gamma=0.35, kappa=0.5, sigma=0.01),
+        ]
+    strategies = []
+    for entry in cli_sets:
+        strategy_id = entry.get("id")
+        params = {k: v for k, v in entry.items() if k != "id"}
+        strategies.append(_instantiate_baseline_strategy(strategy_id, params, cfg))
+    return strategies
+
+
+def _coerce_grid_values(value):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw_items = [item.strip() for item in value.split(",")]
+    elif isinstance(value, (list, tuple)):
+        raw_items = value
+    else:
+        raw_items = [value]
+
+    values = []
+    for item in raw_items:
+        if item == "":
+            continue
+        if isinstance(item, bool):
+            values.append(item)
+            continue
+        text = str(item).strip()
+        if text.lower() in {"true", "false"}:
+            values.append(text.lower() == "true")
+            continue
+        try:
+            values.append(float(text))
+        except ValueError:
+            values.append(text)
+    return values
+
+
+def _iter_grid(param_grid):
+    keys = list(param_grid.keys())
+    if not keys:
+        yield {}
+        return
+    values = [_coerce_grid_values(param_grid[key]) for key in keys]
+    values = [items if items else [None] for items in values]
+    for combo in product(*values):
+        yield {key: value for key, value in zip(keys, combo) if value is not None}
+
+
+def _default_grid_by_strategy(cfg=None):
+    meta = _baseline_meta_from_cfg(cfg) if cfg is not None else BASELINE_STRATEGY_META
+    return {item["id"]: item["params"] for item in meta}
+
+
+def build_baseline_strategies(cfg, selected_strategy_ids=None, grid=None):
+    meta = _baseline_meta_from_cfg(cfg)
+    selected = selected_strategy_ids or [item["id"] for item in meta]
+    default_grid = _default_grid_by_strategy(cfg)
+    grid = grid or default_grid
+    strategies = []
+
+    for strategy_id in selected:
+        param_grid = grid.get(strategy_id, default_grid.get(strategy_id, {}))
+        for params in _iter_grid(param_grid):
+            strategies.append(_instantiate_baseline_strategy(strategy_id, params, cfg))
+
+    return strategies
+
+
+def _scale_backtest_pnl(results_dict, cumulative_series_by_strategy=None, realized_series_by_strategy=None):
+    scale = float(PNL_DISPLAY_SCALE)
+    if scale == 1.0:
+        return results_dict, cumulative_series_by_strategy, realized_series_by_strategy
+    scaled_results = {
+        name: [float(value) * scale for value in values]
+        for name, values in results_dict.items()
+    }
+    scaled_cumulative = cumulative_series_by_strategy
+    if cumulative_series_by_strategy is not None:
+        scaled_cumulative = {
+            name: [(idx, float(pnl) * scale) for idx, pnl in points]
+            for name, points in cumulative_series_by_strategy.items()
+        }
+    scaled_realized = realized_series_by_strategy
+    if realized_series_by_strategy is not None:
+        scaled_realized = {
+            name: [(idx, float(pnl) * scale) for idx, pnl in points]
+            for name, points in realized_series_by_strategy.items()
+        }
+    return scaled_results, scaled_cumulative, scaled_realized
+
+
+def _stats_summary(results_dict):
+    summary = []
+    for name, pnl_list in results_dict.items():
+        if len(pnl_list) == 0:
+            continue
+        arr = np.asarray(pnl_list, dtype=np.float64)
+        summary.append({
+            "Strategy": name,
+            "Mean": float(np.mean(arr)),
+            "Std": float(np.std(arr)),
+            "Min": float(np.min(arr)),
+            "Max": float(np.max(arr)),
+            "Median": float(np.median(arr)),
+            "Q25": float(np.percentile(arr, 25)),
+            "Q75": float(np.percentile(arr, 75)),
+            "N": int(len(arr)),
+        })
+    return summary
+
+
+def _write_machine_readable_stats(output_dir, stats_summary, results_dict):
+    json_path = os.path.join(output_dir, "statistics_summary.json")
+    csv_path = os.path.join(output_dir, "statistics_summary.csv")
+    pnl_path = os.path.join(output_dir, "pnl_data.json")
+
+    with open(json_path, "w", encoding="utf-8") as fp:
+        json.dump(stats_summary, fp, indent=2)
+
+    with open(csv_path, "w", newline="", encoding="utf-8") as fp:
+        fieldnames = ["Strategy", "Mean", "Std", "Min", "Max", "Median", "Q25", "Q75", "N"]
+        writer = csv.DictWriter(fp, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(stats_summary)
+
+    with open(pnl_path, "w", encoding="utf-8") as fp:
+        json.dump({name: [float(x) for x in values] for name, values in results_dict.items()}, fp)
+
+    return [json_path, csv_path, pnl_path]
+
+
+def run_baseline_backtest(cfg, options=None, progress_callback=None):
+    """Run baseline strategies from GUI/API options and return saved artifacts."""
+    options = options or {}
+
+    print("\n" + "=" * 60)
+    print("RUNNING GUI BASELINE BACKTEST")
+    print("=" * 60 + "\n")
+
+    include_trained_model = bool(options.get("include_trained_model", False))
+    train_days = parse_split(cfg.data, "train") if include_trained_model else []
+    test_days = parse_split(cfg.data, "test")
+    selected_indices = options.get("selected_test_day_indices") or []
+    if selected_indices:
+        test_days_to_use = [
+            test_days[int(idx)]
+            for idx in selected_indices
+            if 0 <= int(idx) < len(test_days)
+        ]
+    else:
+        num_test_days = options.get("num_test_days", getattr(cfg.train, "num_test_days", None))
+        if num_test_days is not None and int(num_test_days) > 0:
+            test_days_to_use = test_days[: int(num_test_days)]
+        else:
+            test_days_to_use = test_days
+
+    if not test_days_to_use:
+        raise ValueError("No test days selected for baseline backtest")
+
+    if cfg.data.features.use_dynamic and include_trained_model:
+        attach_dyn(train_days, cfg)
+        attach_dyn(test_days_to_use, cfg)
+        dyn_norm_stats = _fit_dyn_norm(train_days)
+        _apply_dyn_norm(train_days + test_days_to_use, dyn_norm_stats)
+    elif cfg.data.features.use_dynamic:
+        attach_dyn(test_days_to_use, cfg)
+
+    env = MMEnv(cfg.env)
+    T = cfg.data.window_T
+    baseline_mode = options.get("baseline_mode", getattr(cfg.train, "baseline_mode", "random"))
+    num_runs = int(options.get("num_runs", getattr(cfg.train, "baseline_runs", 200)))
+    base_seed = int(options.get("seed", getattr(cfg.train, "seed", 42)))
+    output_root = options.get("output_dir") or os.path.join(os.getcwd(), "backtest_results")
+    output_dir = os.path.abspath(output_root)
+    os.makedirs(output_dir, exist_ok=True)
+
+    strategies = build_baseline_strategies(
+        cfg,
+        selected_strategy_ids=options.get("strategies"),
+        grid=options.get("grid"),
+    )
+    if not strategies and not include_trained_model:
+        raise ValueError("No baseline strategies or trained model selected")
+
+    print(f"Loaded {len(test_days_to_use)} test day(s)")
+    print(f"Strategies/grid points: {len(strategies)}")
+    print(f"Baseline mode: {baseline_mode}")
+    if baseline_mode == "random":
+        print(f"Runs per strategy: {num_runs}")
+    elif baseline_mode != "sequential_full_test":
+        raise ValueError(
+            f"Unknown baseline_mode='{baseline_mode}'. Supported: ['random', 'sequential_full_test']"
+        )
+
+    results_dict = {}
+    trades_by_strategy = {}
+    cumulative_series_by_strategy = {}
+    realized_series_by_strategy = {}
+    inventory_series_by_strategy = {}
+    total_work_units = (len(strategies) + (1 if include_trained_model else 0)) * (
+        num_runs if baseline_mode == "random" else len(test_days_to_use)
+    )
+    completed_work_units = 0
+
+    def report_progress(increment=0, message=None, phase="running"):
+        nonlocal completed_work_units
+        completed_work_units = min(total_work_units, completed_work_units + int(increment))
+        if progress_callback is not None:
+            progress_callback(
+                {
+                    "phase": phase,
+                    "current": completed_work_units,
+                    "total": total_work_units,
+                    "message": message or "Running backtest",
+                }
+            )
+
+    report_progress(0, "Backtest initialized")
+
+    for strategy_idx, strategy in enumerate(strategies):
+        strategy_name = strategy.get_name()
+        print(f"\nRunning strategy: {strategy_name}")
+        report_progress(0, f"Running {strategy_name}")
+        if baseline_mode == "random":
+            strategy_seeds = [base_seed + strategy_idx * 10000 + i for i in range(num_runs)]
+            pnl_list, strategy_trades = run_strategy(
+                strategy,
+                test_days_to_use,
+                env,
+                cfg,
+                num_runs,
+                T,
+                strategy_seeds,
+                progress_callback=lambda inc, msg, name=strategy_name: report_progress(inc, f"{name}: {msg}"),
+            )
+        else:
+            pnl_list, strategy_trades, pnl_curve_points, realized_curve_points, inv_curve_points = run_strategy_sequential_full_test(
+                strategy,
+                test_days_to_use,
+                env,
+                cfg,
+                T,
+                progress_callback=lambda inc, msg, name=strategy_name: report_progress(inc, f"{name}: {msg}"),
+            )
+
+        if len(pnl_list) == 0:
+            print(f"\n   WARNING: No successful runs for {strategy_name}")
+            continue
+
+        results_dict[strategy_name] = [float(value) for value in pnl_list]
+        trades_by_strategy[strategy_name] = strategy_trades
+        if baseline_mode == "sequential_full_test" and pnl_curve_points:
+            cumulative_series_by_strategy[strategy_name] = pnl_curve_points
+        if baseline_mode == "sequential_full_test" and realized_curve_points:
+            realized_series_by_strategy[strategy_name] = realized_curve_points
+        if baseline_mode == "sequential_full_test" and inv_curve_points:
+            inventory_series_by_strategy[strategy_name] = inv_curve_points
+
+    if include_trained_model:
+        checkpoint_path = options.get("checkpoint_path") or os.path.join(os.getcwd(), "checkpoints", "checkpoint_best.pth")
+        checkpoint_path = os.path.abspath(str(checkpoint_path))
+        if not os.path.isfile(checkpoint_path):
+            raise FileNotFoundError(f"Trained model checkpoint not found: {checkpoint_path}")
+
+        print(f"\nRunning trained model checkpoint: {checkpoint_path}")
+        report_progress(0, "Running trained model checkpoint")
+        model_env = MMEnv(cfg.env)
+        model_name = f"TrainedModel({os.path.basename(checkpoint_path)})"
+
+        levels = int(cfg.data.levels)
+        dyn_dim = 0
+        if cfg.data.features.use_dynamic and train_days:
+            dyn_dim = int(train_days[0]["dyn"].shape[1])
+        norm_stats = _fit_lob_norm(train_days, cfg)
+        agent, device = _load_trained_agent(cfg, checkpoint_path, dyn_dim)
+
+        if baseline_mode == "random":
+            model_seeds = [base_seed + 900000 + i for i in range(num_runs)]
+            pnl_list, model_trades = run_trained_model_random(
+                agent,
+                test_days_to_use,
+                model_env,
+                cfg,
+                num_runs,
+                T,
+                norm_stats,
+                levels,
+                device,
+                model_seeds,
+                progress_callback=lambda inc, msg: report_progress(inc, f"Trained model: {msg}"),
+            )
+        else:
+            pnl_list, model_trades, pnl_curve_points, realized_curve_points, inv_curve_points = run_trained_model_sequential_full_test(
+                agent,
+                test_days_to_use,
+                model_env,
+                cfg,
+                T,
+                norm_stats,
+                levels,
+                device,
+                progress_callback=lambda inc, msg: report_progress(inc, f"Trained model: {msg}"),
+            )
+
+        if len(pnl_list) > 0:
+            results_dict[model_name] = [float(value) for value in pnl_list]
+            trades_by_strategy[model_name] = model_trades
+            if baseline_mode == "sequential_full_test" and pnl_curve_points:
+                cumulative_series_by_strategy[model_name] = pnl_curve_points
+            if baseline_mode == "sequential_full_test" and realized_curve_points:
+                realized_series_by_strategy[model_name] = realized_curve_points
+            if baseline_mode == "sequential_full_test" and inv_curve_points:
+                inventory_series_by_strategy[model_name] = inv_curve_points
+        else:
+            print("\n   WARNING: No successful trained model runs")
+
+    if not results_dict:
+        raise RuntimeError("Backtest completed without successful strategy runs")
+
+    for strategy_name, trade_rows in trades_by_strategy.items():
+        safe_name = _safe_strategy_name(strategy_name)
+        trades_path = os.path.join(output_dir, f"trades_{safe_name}.csv")
+        with open(trades_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["timestamp", "price", "volume", "direction"])
+            writer.writerows(trade_rows)
+
+    image_format = options.get("image_format", "jpg")
+    report_progress(0, "Generating plots and statistics", phase="finalizing")
+    results_dict, cumulative_series_by_strategy, realized_series_by_strategy = _scale_backtest_pnl(
+        results_dict,
+        cumulative_series_by_strategy,
+        realized_series_by_strategy,
+    )
+    plot_distributions(
+        results_dict,
+        output_dir,
+        cumulative_series_by_strategy=cumulative_series_by_strategy if baseline_mode == "sequential_full_test" else None,
+        realized_series_by_strategy=realized_series_by_strategy if baseline_mode == "sequential_full_test" else None,
+        inventory_series_by_strategy=inventory_series_by_strategy if baseline_mode == "sequential_full_test" else None,
+        image_format=image_format,
+    )
+
+    stats = _stats_summary(results_dict)
+    _write_machine_readable_stats(output_dir, stats, results_dict)
+    report_progress(total_work_units - completed_work_units, "Backtest completed", phase="completed")
+
+    artifacts = sorted(
+        name for name in os.listdir(output_dir)
+        if os.path.isfile(os.path.join(output_dir, name))
+    )
+    return {
+        "output_dir": output_dir,
+        "baseline_mode": baseline_mode,
+        "num_test_days": len(test_days_to_use),
+        "num_strategies": len(results_dict),
+        "stats": stats,
+        "artifacts": artifacts,
+    }
+
+
 @hydra.main(config_path="../config", config_name="config", version_base=None)
 def main(cfg: DictConfig):
     """
@@ -555,12 +1293,7 @@ def main(cfg: DictConfig):
     env = MMEnv(cfg.env)
     T = cfg.data.window_T
     
-    strategies = [
-        SimpleFixedPolicy(bias_offset=0.05, spread_offset=0.05),
-        SimpleFixedPolicy(bias_offset=0.0, spread_offset=0.02),   
-        StoikovPolicy(inv_sensitivity=0.25, base_spread=0.06, max_inv_units=cfg.env.max_inventory_units),
-        AvellanedaStoikovPolicy(gamma=0.35, kappa=0.5, sigma=0.01),
-    ]
+    strategies = _cli_strategies_from_cfg(cfg)
     
     # configuration
     num_runs = getattr(cfg.train, 'baseline_runs', 200)

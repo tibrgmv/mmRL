@@ -2,7 +2,6 @@ import numpy as np
 
 
 def _safe_array(x):
-    """Convert input to 1D float32 numpy array."""
     arr = np.asarray(x, dtype=np.float32).reshape(-1)
     return arr
 
@@ -12,6 +11,7 @@ def validate_quotes(
     best_bid,
     best_ask,
     trade_price=None,
+    trade_size=None,
     max_rel_dev: float = 0.30,
     context: str = "",
 ):
@@ -60,7 +60,7 @@ def validate_quotes(
     dev_bad = (rel_dev_bb > max_rel_dev) | (rel_dev_ba > max_rel_dev)
     mask &= ~dev_bad
 
-    # trades (optional) ----------------------------------------------------
+    # trades ---------------------------------------------------------------
     if trade_price is not None:
         tp = _safe_array(trade_price)
         if len(tp) != n:
@@ -69,11 +69,22 @@ def validate_quotes(
                 f"trade_price={len(tp)}, mid={len(mid)} context={context}"
             )
 
-        bad_tp = ~np.isfinite(tp) | (tp <= 0)
+        if trade_size is not None:
+            ts = _safe_array(trade_size)
+            if len(ts) != n:
+                raise ValueError(
+                    f"validate_quotes: trade_size length mismatch: "
+                    f"trade_size={len(ts)}, mid={len(mid)} context={context}"
+                )
+            has_trade = np.isfinite(ts) & (ts > 0)
+        else:
+            has_trade = np.ones(n, dtype=bool)
+
+        bad_tp = (~np.isfinite(tp) | (tp <= 0)) & has_trade
         with np.errstate(divide="ignore", invalid="ignore"):
             rel_dev_tp = np.abs(tp - mid) / np.clip(mid, 1e-8, None)
 
-        tp_bad = bad_tp | (rel_dev_tp > max_rel_dev)
+        tp_bad = bad_tp | ((rel_dev_tp > max_rel_dev) & has_trade)
         mask &= ~tp_bad
 
     # logging of filtered rows ---------------------------------------------
@@ -89,9 +100,76 @@ def validate_quotes(
     return mask
 
 
+def build_valid_starts(
+    mid,
+    data_ts=None,
+    episode_len: int = 800,
+    max_gap_sec: float = 2.0,
+    max_jump_rel: float = 0.005,
+    max_flat_run: int = 300,
+    context: str = "",
+):
+    """
+    Build a mask of indices from which an episode of length 'episode_len' can
+    start without crossing a structural discontinuity in the data
+
+    """
+    mid = _safe_array(mid)
+    n = len(mid)
+    if n < episode_len:
+        return np.zeros(n, dtype=bool)
+
+    bad_position = np.zeros(n, dtype=bool)
+    bad_transition = np.zeros(max(n - 1, 0), dtype=bool)
+
+    if n >= 2:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            rel = np.abs(np.diff(mid)) / np.maximum(np.abs(mid[:-1]), 1e-8)
+        bad_transition |= rel > max_jump_rel
+
+        if data_ts is not None:
+            ts = np.asarray(data_ts, dtype=np.float64).reshape(-1)
+            if len(ts) == n:
+                dt = np.diff(ts)
+                bad_transition |= ~np.isfinite(dt)
+                bad_transition |= dt > max_gap_sec
+                bad_transition |= dt < 0
+
+        # flat runs ----------------------------------------------------
+        same = np.concatenate([[False], np.diff(mid) == 0])  # shape (n,)
+        # run-length encode using cumulative groups
+        change = np.concatenate([[True], np.diff(mid) != 0])
+        group_id = np.cumsum(change) - 1
+        _, counts = np.unique(group_id, return_counts=True)
+        run_lengths = counts[group_id]
+        bad_position |= run_lengths > max_flat_run
+
+    # combined: episode [i, i+L-1] valid iff
+    #   bad_position[i:i+L].sum() == 0 AND bad_transition[i:i+L-1].sum() == 0
+    cum_pos = np.concatenate([[0], np.cumsum(bad_position.astype(np.int64))])
+    cum_tr = np.concatenate([[0], np.cumsum(bad_transition.astype(np.int64))])
+
+    L = episode_len
+    max_i = n - L
+    valid = np.zeros(n, dtype=bool)
+    pos_sums = cum_pos[L : max_i + 1 + L] - cum_pos[: max_i + 1]
+    tr_sums = cum_tr[L - 1 : max_i + L] - cum_tr[: max_i + 1]
+    valid[: max_i + 1] = (pos_sums == 0) & (tr_sums == 0)
+
+    n_valid = int(valid.sum())
+    if context:
+        bad_runs = int(bad_position.sum())
+        bad_tr = int(bad_transition.sum())
+        print(
+            f"[valid-starts] {context}: {n_valid}/{n} valid starts; "
+            f"flat-rows={bad_runs}, bad-transitions={bad_tr}"
+        )
+    return valid
+
+
 def validate_env_step(mid, best_bid, best_ask, t: int, max_rel_dev: float = 0.30):
     """
-    Lightweight per-step validation for MMEnv.step.
+    Lightweight per-step validation for MMEnv.step
 
     - Checks finiteness and positivity of mid, bid, ask
     - Ensures bid <= mid <= ask
